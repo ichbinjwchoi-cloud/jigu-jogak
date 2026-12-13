@@ -1,0 +1,1049 @@
+/* 지구조각 — 개인 여행 노트 */
+'use strict';
+(function () {
+  const VERSION = '1.0.0';
+  const API = String(window.JIGU_API || '').trim();
+  const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
+
+  // ───────── 저장소(이 기기) ─────────
+  const K = { store: 'jigu.v1.store', time: 'jigu.v1.serverTime', pin: 'jigu.v1.pin', dirty: 'jigu.v1.dirty', collapsed: 'jigu.v1.collapsed' };
+  const ls = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 저장 공간 부족 등 */ } },
+    del(k) { try { localStorage.removeItem(k); } catch (e) { } }
+  };
+
+  // ───────── 상수 ─────────
+  const CATS = [['sight', '🏛', '관광'], ['flight', '✈️', '비행기'], ['transit', '🚇', '대중교통'], ['taxi', '🚕', '택시'], ['food', '🍽', '식사'], ['cafe', '☕', '카페'], ['shop', '🛍', '쇼핑']];
+  const CAT = Object.fromEntries(CATS.map(c => [c[0], { icon: c[1], name: c[2] }]));
+  const ROUTE = new Set(['transit', 'taxi']);
+  const NOPLACE = new Set(['flight']);
+  const WISH = { buy: { icon: '🛍', name: '사올 것' }, eat: { icon: '🍜', name: '먹을 것' } };
+  const WD = ['일', '월', '화', '수', '목', '금', '토'];
+  const TYPE_NAME = { trip: '여행', plan: '일정', stay: '숙소', wish: '위시', cbig: '대분류', cgroup: '소분류', citem: '준비물' };
+  const FIELD_NAME = {
+    title: '내용/제목', time: '시간', endTime: '종료 시간', cat: '카테고리', place: '장소', placeUrl: '지도 링크', from: '출발지', to: '도착지',
+    memo: '메모', name: '이름', checked: '체크', done: '완료', planIds: '연결된 일정', start: '시작일', days: '일수', cities: '도시',
+    dayCities: '날짜별 도시', emoji: '이모지', inDay: '체크인 날짜', outDay: '체크아웃 날짜', inTime: '체크인 시간', outTime: '체크아웃 시간',
+    kind: '종류', order: '순서', day: '날짜'
+  };
+
+  // ───────── 상태 ─────────
+  const S = {
+    store: new Map(),
+    dirty: {}, seq: {}, timers: {}, inflight: {}, force: {},
+    serverTime: 0, lastSync: 0, online: navigator.onLine, lastErr: false,
+    view: { tab: 'trips', tripId: null, sub: 'plan', day: 0, wishKind: 'buy' },
+    dayByTrip: {}, edit: false, collapsed: {}, expanded: new Set(),
+    sheet: null, conflicts: [], renderPending: false, slide: ''
+  };
+
+  // ───────── 유틸 ─────────
+  const $ = s => document.querySelector(s);
+  const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2));
+  const pad = n => String(n).padStart(2, '0');
+  function parseD(s) { const [y, m, d] = String(s).split('-').map(Number); return new Date(y, m - 1, d); }
+  function ymd(dt) { return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()); }
+  function addDays(s, n) { const d = parseD(s); d.setDate(d.getDate() + n); return ymd(d); }
+  function diffDays(a, b) { return Math.round((parseD(b) - parseD(a)) / 86400000); }
+  function fmtMD(s) { const d = parseD(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; }
+  function today() { return ymd(new Date()); }
+  function fmtTime(ms) { if (!ms) return '-'; const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+  const isWide = () => window.matchMedia('(min-width: 860px)').matches;
+  const gmapSearch = q => 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
+  const gmapRoute = (a, b, mode) => `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(a)}&destination=${encodeURIComponent(b)}&travelmode=${mode}`;
+
+  function toast(msg) {
+    const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  // ───────── 데이터 조회 ─────────
+  const alive = r => r && !r.deletedAt;
+  function isVisible(r, depth) {
+    if (!alive(r)) return false;
+    if (r.parent && (depth || 0) < 5) { const p = S.store.get(r.parent); if (p && !isVisible(p, (depth || 0) + 1)) return false; }
+    return true;
+  }
+  function list(type, parent) {
+    const out = [];
+    for (const r of S.store.values()) if (r.type === type && (parent === undefined || r.parent === parent) && isVisible(r)) out.push(r);
+    return out;
+  }
+  const byOrder = (a, b) => (a.data.order ?? 0) - (b.data.order ?? 0) || (a.data.created || 0) - (b.data.created || 0);
+  const byTime = (a, b) => {
+    const ta = a.data.time || '', tb = b.data.time || '';
+    if (ta && !tb) return -1; if (!ta && tb) return 1;
+    return ta.localeCompare(tb) || (a.data.created || 0) - (b.data.created || 0);
+  };
+  const get = id => S.store.get(id);
+  function plansOfDay(tripId, d) { return list('plan', tripId).filter(p => (p.data.day || 0) === d).sort(byTime); }
+  function staysOfDay(tripId, d) { return list('stay', tripId).filter(s => s.data.inDay <= d && d <= s.data.outDay).sort((a, b) => a.data.inDay - b.data.inDay); }
+  function wishesOfPlan(tripId, planId) { return list('wish', tripId).filter(w => (w.data.planIds || []).includes(planId)); }
+  function cityOf(trip, d) { const dc = trip.data.dayCities || []; return dc[d] || (trip.data.cities || [])[0] || ''; }
+
+  // ───────── 이 기기 저장 ─────────
+  function loadLocal() {
+    for (const r of ls.get(K.store, [])) if (r && r.id) S.store.set(r.id, r);
+    S.serverTime = ls.get(K.time, 0);
+    S.dirty = ls.get(K.dirty, {});
+    S.collapsed = ls.get(K.collapsed, {});
+  }
+  let persistT;
+  function persist() { clearTimeout(persistT); persistT = setTimeout(persistNow, 250); }
+  function persistNow() {
+    clearTimeout(persistT);
+    ls.set(K.store, [...S.store.values()]);
+    ls.set(K.time, S.serverTime);
+    ls.set(K.dirty, S.dirty);
+  }
+
+  // ───────── 서버 통신 ─────────
+  async function api(action, body) {
+    if (!API_READY) throw Object.assign(new Error('noapi'), { noapi: true });
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 30000);
+    try {
+      const res = await fetch(API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(Object.assign({ action, pin: ls.get(K.pin, '') }, body || {})),
+        signal: ctrl.signal,
+        redirect: 'follow'
+      });
+      const j = await res.json();
+      if (!j.ok && (j.error === 'bad_pin' || j.error === 'no_pin' || j.error === 'locked')) {
+        authFail(j.error);
+        throw Object.assign(new Error('auth'), { auth: true });
+      }
+      return j;
+    } finally { clearTimeout(t); }
+  }
+
+  function setOnline(v) {
+    if (S.online === v) return;
+    S.online = v; setStatus(); render();
+  }
+
+  let pulling = false;
+  async function pull() {
+    if (pulling || !ls.get(K.pin, '')) return;
+    pulling = true;
+    try {
+      const j = await api('pull', { since: S.serverTime ? S.serverTime - 60000 : 0 });
+      if (!j.ok) throw new Error(j.error || 'pull');
+      let changed = false;
+      for (const r of j.records) if (applyRemote(r)) changed = true;
+      S.serverTime = j.serverTime; S.lastSync = Date.now();
+      persist();
+      setOnline(true);
+      if (changed) requestRender();
+      retryDirty();
+      renderStatus();
+    } catch (e) {
+      if (!e.auth) setOnline(false);
+    } finally { pulling = false; }
+  }
+
+  function applyRemote(r) {
+    const l = S.store.get(r.id);
+    if (l && l.version >= r.version) return false;
+    if (S.dirty[r.id] || S.inflight[r.id]) return false; // 내가 고치는 중 → 저장할 때 충돌로 확인
+    S.store.set(r.id, r);
+    return true;
+  }
+
+  function queueSave(id, op, delay) {
+    if (S.dirty[id] === 'remove' && op === 'save') return;
+    S.dirty[id] = op;
+    S.seq[id] = (S.seq[id] || 0) + 1;
+    persist(); setStatus();
+    clearTimeout(S.timers[id]);
+    S.timers[id] = setTimeout(() => send(id), delay);
+  }
+
+  async function send(id) {
+    clearTimeout(S.timers[id]); delete S.timers[id];
+    const op = S.dirty[id];
+    if (!op || S.inflight[id]) return;
+    if (S.conflicts.some(c => c.id === id)) return;
+    const rec = S.store.get(id);
+    if (!rec) { delete S.dirty[id]; return; }
+    S.inflight[id] = true; setStatus();
+    const sentSeq = S.seq[id];
+    const force = !!S.force[id];
+    try {
+      const j = op === 'remove'
+        ? await api('remove', { id, baseVersion: rec.version, force: true })
+        : await api('save', { record: { id, type: rec.type, parent: rec.parent, data: rec.data }, baseVersion: rec.version, force });
+      if (j.ok) {
+        delete S.force[id];
+        S.lastErr = false;
+        const cur = S.store.get(id);
+        if (j.record && cur) {
+          cur.version = j.record.version; cur.updatedAt = j.record.updatedAt;
+          if (op === 'remove') cur.deletedAt = j.record.deletedAt;
+        }
+        if (S.seq[id] === sentSeq) delete S.dirty[id];
+        persist();
+      } else if (j.error === 'conflict') {
+        S.conflicts.push({ id, server: j.server });
+        showConflict();
+      } else {
+        S.lastErr = true;
+        setTimeout(() => { if (S.dirty[id] && !S.timers[id]) send(id); }, 10000);
+      }
+    } catch (e) {
+      if (!e.auth) setOnline(false);
+    } finally {
+      delete S.inflight[id];
+      if (S.dirty[id] && S.seq[id] !== sentSeq && !S.timers[id] && S.online) send(id);
+      setStatus();
+    }
+  }
+
+  function retryDirty() {
+    for (const id of Object.keys(S.dirty)) if (!S.timers[id] && !S.inflight[id]) send(id);
+  }
+
+  async function flushAll() {
+    const ids = Object.keys(S.dirty);
+    await Promise.all(ids.map(id => send(id)));
+    // 진행 중이던 저장이 끝날 때까지 잠시 대기
+    for (let i = 0; i < 40 && Object.keys(S.inflight).length; i++) await new Promise(r => setTimeout(r, 250));
+  }
+
+  function setStatus() {
+    renderStatus();
+  }
+
+  // ───────── 데이터 변경 ─────────
+  function canEdit() { return S.online && API_READY; }
+  function update(id, patch, delay) {
+    const r = S.store.get(id);
+    if (!r || !canEdit()) return;
+    r.data = Object.assign({}, r.data, patch);
+    persist();
+    queueSave(id, 'save', delay ?? 1000);
+  }
+  function create(type, parent, data) {
+    if (!canEdit()) return null;
+    const r = { id: uid(), type, parent: parent || '', data: Object.assign({ created: Date.now() }, data), version: 0, updatedAt: 0, deletedAt: 0 };
+    S.store.set(r.id, r);
+    persist();
+    queueSave(r.id, 'save', 0);
+    return r;
+  }
+  function removeRec(id) {
+    const r = S.store.get(id);
+    if (!r || !canEdit()) return;
+    r.deletedAt = Date.now();
+    persist();
+    queueSave(id, 'remove', 0);
+  }
+  async function restoreRec(id) {
+    if (!canEdit()) return;
+    try {
+      const j = await api('restore', { id });
+      if (j.ok && j.record) { S.store.set(id, j.record); delete S.dirty[id]; persist(); toast('복구했어요'); render(); }
+    } catch (e) { toast('연결이 안 돼서 복구하지 못했어요'); }
+  }
+
+  // ───────── 렌더링 ─────────
+  function editingFocus() {
+    const a = document.activeElement;
+    return a && a.matches && a.matches('input:not([type=checkbox]),textarea,select') && a.closest('#main,#sheet');
+  }
+  // 입력 중이거나 누르는 중에는 화면을 다시 그리지 않음 (탭한 버튼·칸이 사라지는 것 방지)
+  let rT = null;
+  function requestRender() {
+    if (rT) return;
+    rT = setTimeout(() => {
+      rT = null;
+      if (editingFocus() || S.ptr) { S.renderPending = true; return; }
+      render();
+    }, 0);
+  }
+  function flushPending() {
+    setTimeout(() => { if (S.renderPending && !editingFocus() && !S.ptr) render(); }, 0);
+  }
+  document.addEventListener('focusout', flushPending);
+  document.addEventListener('pointerdown', () => { S.ptr = true; }, true);
+  const ptrUp = () => setTimeout(() => { S.ptr = false; flushPending(); }, 0);
+  document.addEventListener('pointerup', ptrUp, true);
+  document.addEventListener('pointercancel', ptrUp, true);
+
+  function render() {
+    S.renderPending = false;
+    if (!ls.get(K.pin, '')) { renderPin(); return; }
+    document.body.classList.toggle('ro', !canEdit());
+    $('#app').hidden = false; $('#pin').hidden = true;
+    renderStatus();
+    renderMain();
+    renderNav();
+    renderSheet();
+  }
+
+  function renderStatus() {
+    const el = $('#status'); if (!el) return;
+    const n = Object.keys(S.dirty).length;
+    let cls, txt;
+    if (!API_READY) { cls = 'err'; txt = '서버 주소 없음'; }
+    else if (!S.online) { cls = 'off'; txt = '오프라인 · 보기만'; }
+    else if (S.conflicts.length) { cls = 'err'; txt = '충돌 확인 필요'; }
+    else if (S.lastErr) { cls = 'err'; txt = '저장 실패 · 재시도'; }
+    else if (n) { cls = 'ing'; txt = '저장 중…'; }
+    else { cls = 'ok'; txt = '저장됨 ✓'; }
+    el.className = 'status ' + cls; el.textContent = txt;
+    const ob = $('#offbar'); if (ob) ob.hidden = S.online || !API_READY;
+  }
+
+  function renderNav() {
+    document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.view.tab));
+    $('#back').hidden = !S.view.tripId;
+    const t = S.view.tripId && get(S.view.tripId);
+    $('#title').textContent = t ? `${t.data.emoji || '🌏'} ${t.data.title || '제목 없는 여행'}` : '지구조각 🌏';
+  }
+
+  function renderMain() {
+    const m = $('#main');
+    if (S.view.tripId) {
+      const t = get(S.view.tripId);
+      if (!t || !isVisible(t)) { S.view.tripId = null; return renderMain(); }
+      m.innerHTML = tripView(t);
+      return;
+    }
+    if (S.view.tab === 'trips') m.innerHTML = tripsView(false);
+    else if (S.view.tab === 'archive') m.innerHTML = tripsView(true);
+    else m.innerHTML = checklistView();
+  }
+
+  // ── 여행 목록 ──
+  function ddayLabel(t) {
+    const d = diffDays(today(), t.data.start);
+    if (d > 0) return 'D-' + d;
+    if (d === 0) return 'D-DAY';
+    return -d < t.data.days ? 'Day ' + (-d + 1) : '다녀옴';
+  }
+  function periodText(t) {
+    const n = t.data.days || 1;
+    const end = addDays(t.data.start, n - 1);
+    return `${fmtMD(t.data.start)} – ${fmtMD(end)} · ${n > 1 ? (n - 1) + '박 ' : ''}${n}일`;
+  }
+  function tripsView(archived) {
+    const trips = list('trip').filter(t => !!t.data.done === archived)
+      .sort((a, b) => archived ? b.data.start.localeCompare(a.data.start) : a.data.start.localeCompare(b.data.start));
+    let h = '';
+    if (!archived) h += `<button class="btn primary wide-btn" data-act="newTrip" ${canEdit() ? '' : 'disabled'}>+ 새 여행</button>`;
+    if (!trips.length) h += `<div class="empty">${archived ? '완료한 여행이 여기에 보관돼요.' : '아직 여행이 없어요.<br>새 여행을 추가해 보세요.'}</div>`;
+    h += '<div class="cards">' + trips.map(t => `
+      <button class="card trip" data-act="openTrip" data-id="${t.id}">
+        <div class="t-emoji">${esc(t.data.emoji || '🌏')}</div>
+        <div class="t-body">
+          <div class="t-title">${esc(t.data.title || '제목 없는 여행')}</div>
+          <div class="t-sub">${esc(periodText(t))}</div>
+          <div class="t-sub">${esc((t.data.cities || []).join(' · '))}</div>
+        </div>
+        ${archived ? '' : `<div class="dday">${ddayLabel(t)}</div>`}
+      </button>`).join('') + '</div>';
+    return h;
+  }
+
+  // ── 여행 상세 ──
+  function tripView(t) {
+    const ro = !canEdit() || t.data.done;
+    let h = `<div class="trip-head">
+      <div class="th-sub">${esc(periodText(t))}${(t.data.cities || []).length ? ' · ' + esc(t.data.cities.join(', ')) : ''}</div>
+      <div class="th-btns">
+        ${t.data.done
+          ? `<button class="btn" data-act="reopenTrip" ${canEdit() ? '' : 'disabled'}>다시 열기</button>`
+          : `<button class="btn" data-act="editTrip" ${ro ? 'disabled' : ''}>✏️ 여행 정보</button>
+             <button class="btn" data-act="doneTrip" ${ro ? 'disabled' : ''}>✔ 완료</button>`}
+      </div></div>`;
+    if (t.data.done) h += `<div class="banner">📦 보관된 여행이에요 · 읽기 전용</div>`;
+    h += `<div class="seg">
+      <button class="${S.view.sub === 'plan' ? 'on' : ''}" data-act="sub" data-v="plan">📅 일정</button>
+      <button class="${S.view.sub === 'wish' ? 'on' : ''}" data-act="sub" data-v="wish">⭐ 위시리스트</button></div>`;
+    h += S.view.sub === 'plan' ? planView(t, ro) : wishView(t, ro);
+    return h;
+  }
+
+  function planView(t, ro) {
+    const n = t.data.days || 1;
+    let d = Math.min(Math.max(S.view.day, 0), n - 1); S.view.day = d;
+    let h = '<div class="chips" id="chips">';
+    for (let i = 0; i < n; i++) {
+      h += `<button class="chip ${i === d ? 'on' : ''}" data-act="day" data-v="${i}">Day${i + 1}<small>${fmtMD(addDays(t.data.start, i))}</small></button>`;
+    }
+    h += '</div>';
+    const date = addDays(t.data.start, d);
+    h += `<div class="daywrap">
+      <button class="arrow l" data-act="dayStep" data-v="-1" ${d === 0 ? 'disabled' : ''}>‹</button>
+      <div class="day ${S.slide}" id="dayPanel">
+        <div class="day-head">
+          <div class="day-title">Day ${d + 1} · ${fmtMD(date)}</div>
+          ${(t.data.cities || []).length > 1 && !ro
+            ? `<select class="city-sel" data-act-change="dayCity">${(t.data.cities).map(c => `<option ${c === cityOf(t, d) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`
+            : `<div class="city">${esc(cityOf(t, d))}</div>`}
+        </div>`;
+    S.slide = '';
+    // 숙소
+    const stays = staysOfDay(t.id, d);
+    h += '<div class="stays">';
+    for (const s of stays) {
+      const sd = s.data;
+      const tag = d === sd.inDay ? `체크인${sd.inTime ? ' ' + esc(sd.inTime) : ''}` : d === sd.outDay ? `체크아웃${sd.outTime ? ' ' + esc(sd.outTime) : ''}` : '숙박';
+      const url = sd.placeUrl || (sd.name ? gmapSearch(sd.name + ' ' + cityOf(t, sd.inDay)) : '');
+      h += `<div class="stay ${d === sd.outDay ? 'out' : ''}" data-act="openStay" data-id="${s.id}">
+        <span>🏨</span><b>${esc(sd.name || '숙소')}</b><span class="tag">${tag}</span>
+        ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener" class="maplink">📍</a>` : ''}
+        ${sd.memo ? `<div class="smemo">${esc(sd.memo)}</div>` : ''}</div>`;
+    }
+    if (!ro) h += `<button class="btn ghost small" data-act="newStay">+ 숙소</button>`;
+    h += '</div>';
+    // 일정
+    const plans = plansOfDay(t.id, d);
+    const wide = isWide();
+    h += `<div class="plans ${wide ? 'wide' : ''}">`;
+    if (wide && plans.length) h += `<div class="prow head"><div>시간</div><div>분류</div><div>내용</div><div>장소</div><div>메모</div><div></div></div>`;
+    for (const p of plans) h += wide ? planRowWide(t, p, ro) : planRow(t, p);
+    if (!plans.length) h += `<div class="empty small">이 날 일정이 아직 없어요.</div>`;
+    h += '</div>';
+    if (!ro) h += `<button class="btn primary wide-btn" data-act="newPlan">+ 일정 추가</button>`;
+    h += `</div><button class="arrow r" data-act="dayStep" data-v="1" ${d === n - 1 ? 'disabled' : ''}>›</button></div>`;
+    return h;
+  }
+
+  function placeLinks(t, p) {
+    const pd = p.data, city = cityOf(t, pd.day || 0);
+    if (ROUTE.has(pd.cat)) {
+      if (!pd.from && !pd.to) return '';
+      const url = gmapRoute((pd.from || '') + ' ' + city, (pd.to || '') + ' ' + city, pd.cat === 'taxi' ? 'driving' : 'transit');
+      return `<a href="${esc(url)}" target="_blank" rel="noopener">🧭 ${esc(pd.from || '?')} → ${esc(pd.to || '?')}</a>`;
+    }
+    if (NOPLACE.has(pd.cat)) return '';
+    if (!pd.place && !pd.placeUrl) return '';
+    const url = pd.placeUrl || gmapSearch(pd.place + ' ' + city);
+    return `<a href="${esc(url)}" target="_blank" rel="noopener">📍 ${esc(pd.place || '지도 열기')}</a>`;
+  }
+
+  function wishBadges(t, p) {
+    const ws = wishesOfPlan(t.id, p.id);
+    if (!ws.length) return '';
+    const b = ws.filter(w => w.data.kind !== 'eat').length, e = ws.filter(w => w.data.kind === 'eat').length;
+    return `<button class="badge" data-act="toggleWish" data-id="${p.id}">${b ? '🛍' + b : ''}${b && e ? ' ' : ''}${e ? '🍜' + e : ''}</button>`;
+  }
+  function wishExpand(t, p) {
+    if (!S.expanded.has(p.id)) return '';
+    const ws = wishesOfPlan(t.id, p.id);
+    if (!ws.length) return '';
+    const ro = !canEdit() || t.data.done;
+    return `<div class="wexp">${ws.map(w => `<label class="wx ${w.data.done ? 'done' : ''}">
+      <input type="checkbox" data-id="${w.id}" data-f="done" ${w.data.done ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+      <span>${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</span></label>`).join('')}</div>`;
+  }
+
+  function planRow(t, p) {
+    const pd = p.data, c = CAT[pd.cat] || CAT.sight;
+    return `<div class="pwrap"><div class="prow" data-act="openPlan" data-id="${p.id}">
+      <div class="ptime">${esc(pd.time || '')}${pd.endTime ? `<small>~${esc(pd.endTime)}</small>` : ''}</div>
+      <div class="pbody">
+        <div class="ptitle"><span class="cat">${c.icon}</span>${esc(pd.title || c.name)}</div>
+        ${placeLinks(t, p) ? `<div class="psub">${placeLinks(t, p)}</div>` : ''}
+        ${pd.memo ? `<div class="pmemo">${esc(pd.memo)}</div>` : ''}
+      </div>
+      ${wishBadges(t, p)}
+    </div>${wishExpand(t, p)}</div>`;
+  }
+
+  function planRowWide(t, p, ro) {
+    const pd = p.data, dis = ro ? 'disabled' : '';
+    const fi = (f, ph, cls) => `<input class="${cls || ''}" data-id="${p.id}" data-f="${f}" value="${esc(pd[f] || '')}" placeholder="${ph}" ${dis}>`;
+    let place;
+    if (ROUTE.has(pd.cat)) place = `<div class="route">${fi('from', '출발')}<span>→</span>${fi('to', '도착')}</div>`;
+    else if (NOPLACE.has(pd.cat)) place = '<div class="muted">—</div>';
+    else place = fi('place', '장소 이름');
+    const link = placeLinks(t, p);
+    return `<div class="pwrap"><div class="prow wide">
+      <div class="c-time"><input type="time" data-id="${p.id}" data-f="time" value="${esc(pd.time || '')}" ${dis}><span>~</span><input type="time" data-id="${p.id}" data-f="endTime" value="${esc(pd.endTime || '')}" ${dis}></div>
+      <div><select data-id="${p.id}" data-f="cat" ${dis}>${CATS.map(c => `<option value="${c[0]}" ${pd.cat === c[0] ? 'selected' : ''}>${c[1]} ${c[2]}</option>`).join('')}</select></div>
+      <div>${fi('title', '내용')}</div>
+      <div class="c-place">${place}${link ? `<span class="lk">${link.replace(/>[^<]*<\/a>$/, '>' + (ROUTE.has(pd.cat) ? '🧭' : '📍') + '</a>')}</span>` : ''}</div>
+      <div>${fi('memo', '메모')}</div>
+      <div class="c-act">${wishBadges(t, p)}<button class="icon" data-act="openPlan" data-id="${p.id}" title="자세히">⋯</button></div>
+    </div>${wishExpand(t, p)}</div>`;
+  }
+
+  // ── 위시리스트 ──
+  function wishView(t, ro) {
+    const k = S.view.wishKind;
+    const all = list('wish', t.id);
+    const items = all.filter(w => (w.data.kind === 'eat' ? 'eat' : 'buy') === k).sort(byOrder);
+    let h = `<div class="seg small">${Object.entries(WISH).map(([key, v]) => `<button class="${k === key ? 'on' : ''}" data-act="wishKind" data-v="${key}">${v.icon} ${v.name} <small>${all.filter(w => (w.data.kind === 'eat' ? 'eat' : 'buy') === key).length}</small></button>`).join('')}</div>`;
+    if (!ro) h += `<form class="addline" data-act-submit="addWish"><input name="name" placeholder="${WISH[k].icon} ${k === 'eat' ? '먹어보고 싶은 음식' : '사오고 싶은 물건'} 입력 후 Enter" autocomplete="off"><button class="btn primary">추가</button></form>`;
+    h += '<div class="wlist">';
+    if (!items.length) h += `<div class="empty small">아직 없어요.</div>`;
+    for (const w of items) {
+      const plans = (w.data.planIds || []).map(get).filter(p => p && isVisible(p)).sort((a, b) => (a.data.day - b.data.day) || byTime(a, b));
+      h += `<div class="witem ${w.data.done ? 'done' : ''}">
+        <input type="checkbox" data-id="${w.id}" data-f="done" ${w.data.done ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+        <div class="wbody" data-act="openWish" data-id="${w.id}">
+          <div class="wname">${esc(w.data.name)}</div>
+          ${w.data.memo ? `<div class="pmemo">${esc(w.data.memo)}</div>` : ''}
+          ${plans.length ? `<div class="wplans">${plans.map(p => `<span class="pchip" data-act="gotoPlan" data-id="${p.id}">Day${(p.data.day || 0) + 1} ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span>`).join('')}</div>` : ''}
+        </div></div>`;
+    }
+    return h + '</div>';
+  }
+
+  // ── 체크리스트 ──
+  function checklistView() {
+    const ro = !canEdit();
+    const ed = S.edit && !ro;
+    const bigs = list('cbig').sort(byOrder);
+    let h = `<div class="cl-head"><h2>준비물 체크리스트</h2><div class="th-btns">
+      <button class="btn ${ed ? 'primary' : ''}" data-act="toggleEdit" ${ro ? 'disabled' : ''}>${ed ? '편집 끝' : '편집'}</button>
+      <button class="btn" data-act="uncheckAll" ${ro ? 'disabled' : ''}>전체 해제</button></div></div>`;
+    for (const b of bigs) {
+      const groups = list('cgroup', b.id).sort(byOrder);
+      h += `<section class="big">`;
+      h += ed
+        ? `<div class="edrow big-ed"><input data-id="${b.id}" data-f="name" value="${esc(b.data.name)}">${moveBtns(b)}</div>`
+        : `<h3>${esc(b.data.name)}</h3>`;
+      for (const g of groups) {
+        const items = list('citem', g.id).sort(byOrder);
+        const col = !!S.collapsed[g.id];
+        h += `<div class="grp">`;
+        h += ed
+          ? `<div class="edrow grp-ed"><input data-id="${g.id}" data-f="name" value="${esc(g.data.name)}">${moveBtns(g)}</div>`
+          : `<button class="grp-t" data-act="collapse" data-id="${g.id}"><span class="tri ${col ? 'c' : ''}">▼</span>${esc(g.data.name)}</button>`;
+        if (!col || ed) {
+          for (const it of items) {
+            h += ed
+              ? `<div class="edrow item-ed"><input data-id="${it.id}" data-f="name" value="${esc(it.data.name)}">${moveBtns(it)}</div>`
+              : `<label class="citem ${it.data.checked ? 'on' : ''}"><input type="checkbox" data-id="${it.id}" data-f="checked" ${it.data.checked ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${esc(it.data.name)}</span></label>`;
+          }
+          if (ed) h += `<button class="btn ghost small" data-act="addCitem" data-id="${g.id}">+ 항목</button>`;
+        }
+        h += `</div>`;
+      }
+      if (ed) h += `<button class="btn ghost small" data-act="addCgroup" data-id="${b.id}">+ 소분류</button>`;
+      h += `</section>`;
+    }
+    if (ed) h += `<button class="btn ghost" data-act="addCbig">+ 대분류</button>`;
+    return h;
+  }
+  function moveBtns(r) {
+    return `<button class="icon" data-act="move" data-id="${r.id}" data-v="-1">↑</button><button class="icon" data-act="move" data-id="${r.id}" data-v="1">↓</button><button class="icon" data-act="delRec" data-id="${r.id}">🗑</button>`;
+  }
+
+  // ───────── 아래에서 올라오는 편집창 ─────────
+  function openSheet(s) { S.sheet = s; renderSheet(true); }
+  function closeSheet() { S.sheet = null; renderSheet(); render(); }
+  function sheetTarget() { return S.sheet && (S.sheet.id ? get(S.sheet.id) : S.sheet.draft); }
+
+  function renderSheet(fresh) {
+    const el = $('#sheet'), bg = $('#sheetbg');
+    if (!S.sheet) { el.hidden = true; bg.hidden = true; el.innerHTML = ''; return; }
+    if (!fresh && editingFocus() && el.contains(document.activeElement)) { S.renderPending = true; return; }
+    const tgt = sheetTarget();
+    if (S.sheet.id && (!tgt || !isVisible(tgt))) { S.sheet = null; return renderSheet(); }
+    const fn = { plan: planSheet, trip: tripSheet, stay: staySheet, wish: wishSheet, settings: settingsSheet, trash: trashSheet }[S.sheet.kind];
+    el.innerHTML = `<div class="grab"></div>` + fn(tgt);
+    el.hidden = false; bg.hidden = false;
+    if (fresh) { el.scrollTop = 0; const f = el.querySelector('[autofocus]'); if (f && isWide()) f.focus(); }
+  }
+
+  const ROflag = () => !canEdit() || (S.view.tripId && get(S.view.tripId) && get(S.view.tripId).data.done);
+  function sfInput(tgt, f, label, ph, type, extra) {
+    const v = tgt.data[f] ?? '';
+    return `<label class="fld"><span>${label}</span><input type="${type || 'text'}" data-sf="${f}" value="${esc(v)}" placeholder="${esc(ph || '')}" ${ROflag() ? 'disabled' : ''} ${extra || ''}></label>`;
+  }
+  function sfText(tgt, f, label, ph) {
+    return `<label class="fld"><span>${label}</span><textarea data-sf="${f}" rows="3" placeholder="${esc(ph || '')}" ${ROflag() ? 'disabled' : ''}>${esc(tgt.data[f] || '')}</textarea></label>`;
+  }
+  function sheetFoot(tgt, delAct) {
+    if (S.sheet.draft) return `<div class="sfoot"><button class="btn" data-act="closeSheet">취소</button><button class="btn primary" data-act="commitDraft">추가</button></div>`;
+    return `<div class="sfoot">${ROflag() ? '' : `<button class="btn danger" data-act="${delAct}">삭제</button>`}<button class="btn primary" data-act="closeSheet">닫기</button></div>`;
+  }
+
+  function planSheet(p) {
+    const t = get(S.view.tripId), pd = p.data, ro = ROflag();
+    let h = `<h3>${S.sheet.draft ? '일정 추가' : '일정'}</h3>`;
+    h += `<div class="row2">${sfInput(p, 'time', '시간', '', 'time')}${sfInput(p, 'endTime', '종료 시간 (선택)', '', 'time')}</div>`;
+    h += `<div class="fld"><span>카테고리</span><div class="catgrid">${CATS.map(c => `<button class="catbtn ${pd.cat === c[0] ? 'on' : ''}" data-act="setCat" data-v="${c[0]}" ${ro ? 'disabled' : ''}>${c[1]}<small>${c[2]}</small></button>`).join('')}</div></div>`;
+    h += sfInput(p, 'title', '내용', '예: 아사쿠사 산책', 'text', 'autofocus');
+    if (ROUTE.has(pd.cat)) {
+      h += `<div class="row2">${sfInput(p, 'from', '출발지', '예: 도쿄역')}${sfInput(p, 'to', '도착지', '예: 시부야역')}</div>`;
+      h += `<div class="hint">출발지와 도착지를 적으면 구글맵 길찾기 링크가 만들어져요.</div>`;
+    } else if (!NOPLACE.has(pd.cat)) {
+      h += sfInput(p, 'place', '장소 이름', '이름만 적어도 구글맵에서 찾아줘요');
+      h += sfInput(p, 'placeUrl', '구글맵 링크 (선택)', '구글맵 공유 링크 붙여넣기', 'url');
+    }
+    const link = placeLinks(t, p); if (link) h += `<div class="linkline">${link}</div>`;
+    h += sfText(p, 'memo', '메모', '예약번호, 운영시간 등');
+    // 날짜 이동
+    const n = t.data.days || 1;
+    h += `<label class="fld"><span>날짜</span><select data-sf="day" ${ro ? 'disabled' : ''}>${Array.from({ length: n }, (_, i) => `<option value="${i}" ${(pd.day || 0) === i ? 'selected' : ''}>Day ${i + 1} · ${fmtMD(addDays(t.data.start, i))}</option>`).join('')}</select></label>`;
+    // 위시 연결
+    const ws = list('wish', t.id).sort(byOrder);
+    const linked = w => S.sheet.draft ? (S.sheet.draft.wishIds || []).includes(w.id) : (w.data.planIds || []).includes(p.id);
+    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label><input type="checkbox" data-linkwish="${w.id}" ${linked(w) ? 'checked' : ''} ${ro ? 'disabled' : ''}> ${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
+    return h + sheetFoot(p, 'delPlan');
+  }
+
+  function tripSheet(t) {
+    const td = t.data, ro = !canEdit();
+    const n = td.days || 1, end = addDays(td.start, n - 1);
+    let h = `<h3>${S.sheet.draft ? '새 여행' : '여행 정보'}</h3>`;
+    h += `<div class="row2 r-emoji">${sfInput(t, 'emoji', '이모지', '🌏')}${sfInput(t, 'title', '제목', '예: 도쿄 겨울여행', 'text', 'autofocus')}</div>`;
+    h += `<div class="row2"><label class="fld"><span>시작일</span><input type="date" data-sf="start" value="${esc(td.start)}" ${ro ? 'disabled' : ''}></label>
+          <label class="fld"><span>종료일</span><input type="date" data-sf="end" value="${esc(end)}" min="${esc(td.start)}" ${ro ? 'disabled' : ''}></label></div>`;
+    h += `<div class="hint">${n > 1 ? (n - 1) + '박 ' : ''}${n}일 · 시작일을 바꾸면 일정은 Day 순서대로 함께 옮겨져요.</div>`;
+    h += `<label class="fld"><span>도시 (쉼표로 구분)</span><input data-sf="cities" value="${esc((td.cities || []).join(', '))}" placeholder="예: 도쿄, 오사카" ${ro ? 'disabled' : ''}></label>`;
+    if ((td.cities || []).length > 1) {
+      h += `<div class="fld"><span>날짜별 도시</span><div class="daycities">`;
+      for (let i = 0; i < n; i++) {
+        h += `<label><small>Day${i + 1} ${fmtMD(addDays(td.start, i))}</small><select data-daycity="${i}" ${ro ? 'disabled' : ''}>${td.cities.map(c => `<option ${c === cityOf(t, i) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>`;
+      }
+      h += `</div></div>`;
+    }
+    if (S.sheet.draft) return h + `<div class="sfoot"><button class="btn" data-act="closeSheet">취소</button><button class="btn primary" data-act="commitDraft">만들기</button></div>`;
+    return h + `<div class="sfoot"><button class="btn danger" data-act="delTrip" ${ro ? 'disabled' : ''}>여행 삭제</button><button class="btn primary" data-act="closeSheet">닫기</button></div>`;
+  }
+
+  function staySheet(s) {
+    const t = get(S.view.tripId), sd = s.data, ro = ROflag(), n = t.data.days || 1;
+    const opt = (from, to, sel) => { let o = ''; for (let i = from; i <= to; i++) o += `<option value="${i}" ${sel === i ? 'selected' : ''}>Day ${i + 1} · ${fmtMD(addDays(t.data.start, i))}</option>`; return o; };
+    let h = `<h3>${S.sheet.draft ? '숙소 추가' : '숙소'}</h3>`;
+    h += sfInput(s, 'name', '숙소 이름', '예: 호텔 그레이서리 신주쿠', 'text', 'autofocus');
+    h += sfInput(s, 'placeUrl', '구글맵 링크 (선택)', '비워 두면 이름으로 찾아요', 'url');
+    h += `<div class="row2"><label class="fld"><span>체크인 날짜</span><select data-sf="inDay" ${ro ? 'disabled' : ''}>${opt(0, n - 2, sd.inDay)}</select></label>
+          <label class="fld"><span>체크아웃 날짜</span><select data-sf="outDay" ${ro ? 'disabled' : ''}>${opt(sd.inDay + 1, n - 1, sd.outDay)}</select></label></div>`;
+    h += `<div class="row2">${sfInput(s, 'inTime', '체크인 시간', '', 'time')}${sfInput(s, 'outTime', '체크아웃 시간', '', 'time')}</div>`;
+    h += sfText(s, 'memo', '메모', '예약번호 등');
+    return h + sheetFoot(s, 'delStay');
+  }
+
+  function wishSheet(w) {
+    const t = get(S.view.tripId), ro = ROflag();
+    let h = `<h3>위시</h3>`;
+    h += `<div class="seg small">${Object.entries(WISH).map(([k, v]) => `<button class="${(w.data.kind === 'eat' ? 'eat' : 'buy') === k ? 'on' : ''}" data-act="setKind" data-v="${k}" ${ro ? 'disabled' : ''}>${v.icon} ${v.name}</button>`).join('')}</div>`;
+    h += sfInput(w, 'name', '이름', '', 'text', 'autofocus');
+    h += sfText(w, 'memo', '메모', '');
+    const ids = w.data.planIds || [];
+    let pl = '';
+    for (let d = 0; d < (t.data.days || 1); d++) {
+      const ps = plansOfDay(t.id, d);
+      if (!ps.length) continue;
+      pl += `<div class="lgroup">Day ${d + 1} · ${fmtMD(addDays(t.data.start, d))}</div>`;
+      pl += ps.map(p => `<label><input type="checkbox" data-linkplan="${p.id}" ${ids.includes(p.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}> ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</label>`).join('');
+    }
+    h += `<div class="fld"><span>이걸 할 수 있는 일정</span>${pl ? `<div class="linklist">${pl}</div>` : '<div class="hint">일정 탭에서 먼저 일정을 추가해 주세요.</div>'}</div>`;
+    return h + sheetFoot(w, 'delWish');
+  }
+
+  function settingsSheet() {
+    const n = Object.keys(S.dirty).length;
+    const trash = trashList().length;
+    return `<h3>설정</h3>
+      <div class="kv"><span>마지막 동기화</span><b>${fmtTime(S.lastSync)}</b></div>
+      <div class="kv"><span>저장 대기</span><b>${n}개</b></div>
+      <div class="kv"><span>연결 상태</span><b>${S.online ? '온라인' : '오프라인 (보기만 가능)'}</b></div>
+      <div class="stack">
+        <button class="btn primary" data-act="manualSave">💾 지금 저장하고 새로고침</button>
+        <button class="btn" data-act="openTrash">🗑 휴지통 (${trash})</button>
+        <button class="btn" data-act="lock">🔒 이 기기 잠그기 (PIN 다시 입력)</button>
+      </div>
+      <div class="hint">지운 항목은 휴지통에 30일 보관돼요. 전체 데이터는 매일 구글 드라이브 「지구조각 백업」 폴더에 60일간 백업돼요.</div>
+      <div class="hint">버전 ${VERSION}</div>
+      <div class="sfoot"><button class="btn primary" data-act="closeSheet">닫기</button></div>`;
+  }
+
+  function trashList() {
+    const limit = Date.now() - 30 * 86400000;
+    return [...S.store.values()].filter(r => r.deletedAt && r.deletedAt > limit && (!r.parent || !get(r.parent) || isVisible(get(r.parent))))
+      .sort((a, b) => b.deletedAt - a.deletedAt);
+  }
+  function recLabel(r) {
+    const d = r.data || {};
+    let name = d.title || d.name || '';
+    if (r.type === 'plan') name = `${(CAT[d.cat] || CAT.sight).icon} ${d.time || ''} ${d.title || ''}`;
+    const trip = (r.type === 'plan' || r.type === 'stay' || r.type === 'wish') && get(r.parent);
+    return `${name || '(이름 없음)'}${trip ? ` · ${trip.data.title || ''}` : ''}`;
+  }
+  function trashSheet() {
+    const items = trashList();
+    let h = `<h3>휴지통</h3><div class="hint">30일이 지나면 완전히 지워져요.</div>`;
+    if (!items.length) h += `<div class="empty small">비어 있어요.</div>`;
+    h += items.map(r => `<div class="trow"><div><small>${TYPE_NAME[r.type] || r.type} · ${fmtTime(r.deletedAt)}</small><div>${esc(recLabel(r))}</div></div>
+      <button class="btn small" data-act="restore" data-id="${r.id}" ${canEdit() ? '' : 'disabled'}>복구</button></div>`).join('');
+    return h + `<div class="sfoot"><button class="btn" data-act="openSettings">← 설정</button><button class="btn primary" data-act="closeSheet">닫기</button></div>`;
+  }
+
+  // ───────── 충돌 ─────────
+  function summarize(a, b) {
+    const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+    const rows = [];
+    for (const k of keys) {
+      if (k === 'created') continue;
+      if (JSON.stringify((a || {})[k]) === JSON.stringify((b || {})[k])) continue;
+      const fmt = v => v === true ? '✔' : v === false ? '✗' : Array.isArray(v) ? (v.length + '개') : (v === undefined || v === '' ? '(비어 있음)' : String(v));
+      rows.push(`<tr><th>${FIELD_NAME[k] || k}</th><td>${esc(fmt((b || {})[k]))}</td><td>${esc(fmt((a || {})[k]))}</td></tr>`);
+    }
+    return rows.join('');
+  }
+  function showConflict() {
+    const m = $('#modal');
+    if (!S.conflicts.length) { m.hidden = true; renderStatus(); return; }
+    const c = S.conflicts[0];
+    const mine = get(c.id), srv = c.server;
+    const rows = summarize(mine && mine.data, srv && srv.data);
+    m.innerHTML = `<div class="mbox"><h3>⚠️ 다른 기기에서 먼저 바뀌었어요</h3>
+      <p>${TYPE_NAME[srv.type] || ''} 「${esc(recLabel(srv))}」${srv.deletedAt ? '<br>다른 기기에서 <b>삭제</b>된 항목이에요.' : ''}</p>
+      ${rows ? `<table class="ctable"><tr><th></th><th>다른 기기</th><th>이 기기</th></tr>${rows}</table>` : ''}
+      <div class="sfoot"><button class="btn" data-act="cTheirs">다른 기기 것 남기기</button><button class="btn primary" data-act="cMine">이 기기 것 남기기</button></div></div>`;
+    m.hidden = false;
+    renderStatus();
+  }
+  function resolveConflict(mine) {
+    const c = S.conflicts.shift();
+    if (!c) return;
+    if (mine) {
+      const r = get(c.id); if (r) { r.version = c.server.version; r.deletedAt = 0; }
+      S.force[c.id] = true;
+      persist();
+      send(c.id);
+    } else {
+      S.store.set(c.id, c.server);
+      delete S.dirty[c.id]; S.seq[c.id] = (S.seq[c.id] || 0) + 1;
+      persist();
+    }
+    showConflict(); render();
+  }
+
+  // ───────── PIN 화면 ─────────
+  function renderPin(msg) {
+    $('#app').hidden = true;
+    const p = $('#pin'); p.hidden = false;
+    p.innerHTML = `<div class="pinbox"><div class="logo">🌏</div><h1>지구조각</h1>
+      ${API_READY ? `<form data-act-submit="pin"><input name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" placeholder="PIN 6자리" autofocus><button class="btn primary">열기</button></form>`
+        : `<p>config.js 파일에 서버 주소가 아직 없어요.</p>`}
+      <p class="pmsg">${esc(msg || '')}</p></div>`;
+    const i = p.querySelector('input'); if (i) i.focus();
+  }
+  function authFail(err) {
+    if (err === 'locked' && ls.get(K.pin, '') && $('#pin').hidden) {
+      // 누군가 PIN을 여러 번 틀려 잠긴 경우: 이 기기의 PIN은 지우지 않고 잠시 오프라인처럼 동작
+      setOnline(false); toast('PIN 입력이 너무 많이 틀려 30분간 잠겼어요'); return;
+    }
+    ls.del(K.pin);
+    renderPin(err === 'locked' ? 'PIN을 너무 많이 틀렸어요. 30분 뒤에 다시 시도해 주세요.' : err === 'no_pin' ? '구글 시트 settings 탭에 PIN이 아직 없어요.' : 'PIN이 맞지 않아요.');
+  }
+  async function submitPin(v) {
+    v = String(v || '').trim();
+    if (!/^\d{6}$/.test(v)) { renderPin('6자리 숫자를 입력해 주세요.'); return; }
+    ls.set(K.pin, v);
+    try {
+      const j = await api('ping');
+      if (j.ok) { S.online = true; render(); pull(); }
+    } catch (e) {
+      if (!e.auth) { ls.del(K.pin); renderPin('서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.'); }
+    }
+  }
+
+  // ───────── 동작 ─────────
+  function curTrip() { return S.view.tripId && get(S.view.tripId); }
+  function goDay(d, dir) {
+    const t = curTrip(); if (!t) return;
+    const n = t.data.days || 1;
+    if (d < 0 || d >= n || d === S.view.day) return;
+    S.slide = dir ? (dir > 0 ? 'slide-l' : 'slide-r') : '';
+    S.view.day = d; S.dayByTrip[t.id] = d;
+    render();
+    const chip = document.querySelector('#chips .chip.on');
+    if (chip) chip.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+  }
+  function siblings(r) { return list(r.type, r.parent).sort(byOrder); }
+  function nextOrder(type, parent) { const s = list(type, parent); return s.length ? Math.max(...s.map(x => x.data.order ?? 0)) + 1 : 0; }
+
+  const A = {
+    tab(el) { S.view.tab = el.dataset.tab; S.view.tripId = null; S.edit = false; render(); window.scrollTo(0, 0); },
+    back() { const t = curTrip(); S.view.tripId = null; S.view.tab = t && t.data.done ? 'archive' : 'trips'; render(); },
+    openTrip(el) {
+      const t = get(el.dataset.id); S.view.tripId = t.id; S.view.sub = 'plan';
+      if (S.dayByTrip[t.id] != null) S.view.day = S.dayByTrip[t.id];
+      else { const k = diffDays(t.data.start, today()); S.view.day = k >= 0 && k < t.data.days ? k : 0; }
+      render(); window.scrollTo(0, 0);
+    },
+    sub(el) { S.view.sub = el.dataset.v; render(); },
+    day(el) { const v = +el.dataset.v; goDay(v, v - S.view.day); },
+    dayStep(el) { goDay(S.view.day + +el.dataset.v, +el.dataset.v); },
+    wishKind(el) { S.view.wishKind = el.dataset.v; render(); },
+    newTrip() {
+      openSheet({ kind: 'trip', draft: { data: { title: '', emoji: '🌏', start: today(), days: 3, cities: [], dayCities: [], done: false } } });
+    },
+    editTrip() { openSheet({ kind: 'trip', id: S.view.tripId }); },
+    doneTrip() {
+      if (!confirm('여행을 완료하고 아카이브에 보관할까요?')) return;
+      update(S.view.tripId, { done: true }, 0); S.view.tripId = null; S.view.tab = 'archive'; render(); toast('아카이브에 보관했어요');
+    },
+    reopenTrip() { update(S.view.tripId, { done: false }, 0); S.view.tab = 'trips'; render(); toast('다시 열었어요'); },
+    delTrip() {
+      if (!confirm('이 여행을 삭제할까요? 휴지통에서 30일 동안 복구할 수 있어요.')) return;
+      removeRec(S.sheet.id); S.sheet = null; S.view.tripId = null; render(); toast('휴지통으로 옮겼어요');
+    },
+    newPlan() { openSheet({ kind: 'plan', draft: { data: { day: S.view.day, cat: 'sight', time: '', endTime: '', title: '', memo: '' }, wishIds: [] } }); },
+    openPlan(el, ev) { if (ev && ev.target.closest('a')) return; openSheet({ kind: 'plan', id: el.dataset.id }); },
+    delPlan() {
+      const id = S.sheet.id;
+      for (const w of list('wish', S.view.tripId)) if ((w.data.planIds || []).includes(id)) update(w.id, { planIds: w.data.planIds.filter(x => x !== id) }, 0);
+      removeRec(id); S.sheet = null; render(); toast('휴지통으로 옮겼어요');
+    },
+    setCat(el) { sheetSet('cat', el.dataset.v, 0); renderSheet(); },
+    toggleWish(el, ev) { ev.stopPropagation(); const id = el.dataset.id; S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id); render(); },
+    newStay() {
+      const t = curTrip(); const n = t.data.days || 1;
+      if (n < 2) { toast('숙소는 2일 이상 여행에서 추가할 수 있어요'); return; }
+      const inDay = Math.min(S.view.day, n - 2);
+      openSheet({ kind: 'stay', draft: { data: { name: '', placeUrl: '', inDay, outDay: inDay + 1, inTime: '', outTime: '', memo: '' } } });
+    },
+    openStay(el, ev) { if (ev && ev.target.closest('a')) return; openSheet({ kind: 'stay', id: el.dataset.id }); },
+    delStay() { removeRec(S.sheet.id); S.sheet = null; render(); toast('휴지통으로 옮겼어요'); },
+    openWish(el) { openSheet({ kind: 'wish', id: el.dataset.id }); },
+    setKind(el) { sheetSet('kind', el.dataset.v, 0); renderSheet(); render(); },
+    delWish() { removeRec(S.sheet.id); S.sheet = null; render(); toast('휴지통으로 옮겼어요'); },
+    gotoPlan(el, ev) {
+      ev.stopPropagation();
+      const p = get(el.dataset.id); if (!p) return;
+      S.view.sub = 'plan'; S.view.day = p.data.day || 0; S.dayByTrip[S.view.tripId] = S.view.day; render();
+    },
+    commitDraft() {
+      const s = S.sheet, d = s.draft.data;
+      if (s.kind === 'trip') {
+        if (!d.start) { toast('시작일을 골라 주세요'); return; }
+        const t = create('trip', '', d);
+        if (t) { S.sheet = null; S.view.tripId = t.id; S.view.sub = 'plan'; S.view.day = 0; render(); }
+        return;
+      }
+      const tripId = S.view.tripId;
+      if (s.kind === 'plan') {
+        const p = create('plan', tripId, d);
+        if (p) for (const wid of s.draft.wishIds || []) { const w = get(wid); if (w) update(wid, { planIds: [...(w.data.planIds || []), p.id] }, 0); }
+      } else if (s.kind === 'stay') {
+        create('stay', tripId, d);
+      }
+      S.sheet = null; render();
+    },
+    closeSheet() { closeSheet(); },
+    openSettings() { openSheet({ kind: 'settings' }); },
+    openTrash() { openSheet({ kind: 'trash' }); },
+    restore(el) { restoreRec(el.dataset.id).then(() => renderSheet()); },
+    async manualSave(el) {
+      if (el) { el.disabled = true; }
+      await flushAll(); await pull();
+      if (el) el.disabled = false;
+      const n = Object.keys(S.dirty).length;
+      toast(!S.online ? '연결이 안 돼서 저장하지 못했어요' : n ? `${n}개가 아직 저장 중이에요` : '모두 저장했어요 ✓');
+      renderSheet();
+    },
+    lock() { if (Object.keys(S.dirty).length && !confirm('아직 저장 중인 내용이 있어요. 그래도 잠글까요?')) return; ls.del(K.pin); S.sheet = null; render(); },
+    toggleEdit() { S.edit = !S.edit; render(); },
+    async uncheckAll() {
+      if (!confirm('체크리스트의 모든 체크를 해제할까요?')) return;
+      await flushAll();
+      try {
+        const j = await api('uncheckAll');
+        if (j.ok) { for (const r of j.records) S.store.set(r.id, r); persist(); render(); toast('전체 해제했어요'); }
+      } catch (e) { toast('연결이 안 돼서 해제하지 못했어요'); }
+    },
+    collapse(el) { const id = el.dataset.id; S.collapsed[id] = !S.collapsed[id]; ls.set(K.collapsed, S.collapsed); render(); },
+    addCitem(el) { const r = create('citem', el.dataset.id, { name: '', checked: false, order: nextOrder('citem', el.dataset.id) }); render(); focusRec(r); },
+    addCgroup(el) { const r = create('cgroup', el.dataset.id, { name: '새 소분류', order: nextOrder('cgroup', el.dataset.id) }); render(); focusRec(r); },
+    addCbig() { const r = create('cbig', '', { name: '새 대분류', order: nextOrder('cbig', '') }); render(); focusRec(r); },
+    move(el) {
+      const r = get(el.dataset.id), sib = siblings(r), i = sib.indexOf(r), j = i + +el.dataset.v;
+      if (j < 0 || j >= sib.length) return;
+      // 순서를 0,1,2…로 다시 매긴 뒤 두 개를 바꿈
+      sib.forEach((x, k) => { if ((x.data.order ?? -1) !== k) update(x.id, { order: k }, 300); });
+      update(sib[i].id, { order: j }, 300); update(sib[j].id, { order: i }, 300);
+      render();
+    },
+    delRec(el) {
+      const r = get(el.dataset.id);
+      const kids = r.type === 'citem' ? 0 : list(r.type === 'cbig' ? 'cgroup' : 'citem', r.id).length;
+      if (!confirm(`「${r.data.name || '이름 없음'}」${kids ? `과 안의 ${kids}개 항목을` : '을'} 삭제할까요? 휴지통에서 30일 동안 복구할 수 있어요.`)) return;
+      removeRec(r.id); render();
+    },
+    cMine() { $('#modal').hidden = true; resolveConflict(true); },
+    cTheirs() { $('#modal').hidden = true; resolveConflict(false); }
+  };
+
+  function focusRec(r) {
+    if (!r) return;
+    const i = document.querySelector(`input[data-id="${r.id}"][data-f="name"]`);
+    if (i) { i.focus(); i.select(); }
+  }
+
+  // 편집창 필드 변경
+  function sheetSet(f, v, delay) {
+    const s = S.sheet; if (!s) return;
+    if (s.id) update(s.id, { [f]: v }, delay);
+    else s.draft.data[f] = v;
+  }
+
+  function sheetChange(el) {
+    const s = S.sheet; if (!s) return;
+    const tgt = sheetTarget();
+    if (el.dataset.linkwish) {
+      const w = get(el.dataset.linkwish);
+      if (s.draft) {
+        const set = new Set(s.draft.wishIds || []); el.checked ? set.add(w.id) : set.delete(w.id); s.draft.wishIds = [...set];
+      } else {
+        const ids = new Set(w.data.planIds || []); el.checked ? ids.add(s.id) : ids.delete(s.id);
+        update(w.id, { planIds: [...ids] }, 300);
+      }
+      requestRender(); return;
+    }
+    if (el.dataset.linkplan) {
+      const ids = new Set(tgt.data.planIds || []); el.checked ? ids.add(el.dataset.linkplan) : ids.delete(el.dataset.linkplan);
+      sheetSet('planIds', [...ids], 300); requestRender(); return;
+    }
+    if (el.dataset.daycity != null) {
+      const dc = (tgt.data.dayCities || []).slice(); dc[+el.dataset.daycity] = el.value;
+      sheetSet('dayCities', dc, 300); requestRender(); return;
+    }
+    const f = el.dataset.sf, v = el.value;
+    if (s.kind === 'trip') {
+      const td = tgt.data;
+      if (f === 'start') { if (v) sheetSet('start', v, 300); requestRender(); return; }
+      if (f === 'end') {
+        const nd = diffDays(td.start, v) + 1;
+        if (!v || nd < 1) { toast('종료일은 시작일보다 빠를 수 없어요'); requestRender(); return; }
+        if (s.id && nd < (td.days || 1)) {
+          const plans = list('plan', s.id).filter(p => (p.data.day || 0) >= nd).length;
+          const stays = list('stay', s.id).filter(x => x.data.outDay >= nd).length;
+          if (plans || stays) {
+            toast(`줄어드는 날짜에 일정 ${plans}개${stays ? `, 숙소 ${stays}개` : ''}가 있어요. 먼저 비워 주세요.`);
+            requestRender(); return;
+          }
+        }
+        const dc = (td.dayCities || []).slice(0, nd);
+        const last = dc.length ? dc[dc.length - 1] : (td.cities || [])[0] || '';
+        while (dc.length < nd) dc.push(last);
+        if (s.id) update(s.id, { days: nd, dayCities: dc }, 300); else { td.days = nd; td.dayCities = dc; }
+        requestRender(); return;
+      }
+      if (f === 'cities') {
+        const cities = v.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+        const n = td.days || 1;
+        const dc = Array.from({ length: n }, (_, i) => cities.includes((td.dayCities || [])[i]) ? td.dayCities[i] : (cities[0] || ''));
+        if (s.id) update(s.id, { cities, dayCities: dc }, 300); else { td.cities = cities; td.dayCities = dc; }
+        requestRender(); return;
+      }
+    }
+    if (s.kind === 'plan' && f === 'day') { sheetSet('day', +v, 300); S.view.day = +v; render(); requestRender(); return; }
+    if (s.kind === 'stay' && (f === 'inDay' || f === 'outDay')) {
+      const n = +v;
+      if (f === 'inDay') { sheetSet('inDay', n, 300); if (sheetTarget().data.outDay <= n) sheetSet('outDay', n + 1, 300); }
+      else sheetSet('outDay', n, 300);
+      requestRender(); return;
+    }
+    // 일반 필드(시간 등)는 input 이벤트에서 이미 저장됨 → 화면만 갱신
+    sheetSet(f, v, 300);
+    requestRender();
+  }
+
+  // ───────── 이벤트 연결 ─────────
+  const TEXTY = el => el.matches('input:not([type=checkbox]):not([type=date]):not([type=time]),textarea');
+  document.addEventListener('click', e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    if (el.tagName === 'FORM') return;
+    const fn = A[el.dataset.act];
+    if (fn) { if (el.tagName === 'BUTTON') e.preventDefault(); fn(el, e); }
+  });
+  document.addEventListener('input', e => {
+    const el = e.target;
+    if (!TEXTY(el)) return;
+    if (el.dataset.f && el.dataset.id) update(el.dataset.id, { [el.dataset.f]: el.value });
+    else if (el.dataset.sf && !['end', 'start', 'cities'].includes(el.dataset.sf)) sheetSet(el.dataset.sf, el.value);
+  });
+  document.addEventListener('change', e => {
+    const el = e.target;
+    if (el.dataset.f && el.dataset.id) {
+      const v = el.type === 'checkbox' ? el.checked : el.value;
+      update(el.dataset.id, { [el.dataset.f]: v }, el.type === 'checkbox' ? 300 : 1000);
+      if (el.type === 'checkbox') render(); else requestRender();
+      return;
+    }
+    if (el.closest('#sheet') && (el.dataset.sf || el.dataset.linkwish || el.dataset.linkplan || el.dataset.daycity != null)) { sheetChange(el); return; }
+    if (el.dataset.actChange === 'dayCity') {
+      const t = curTrip(); const dc = (t.data.dayCities || []).slice(); dc[S.view.day] = el.value;
+      update(t.id, { dayCities: dc }, 300); render();
+    }
+  });
+  document.addEventListener('submit', e => {
+    const f = e.target; e.preventDefault();
+    if (f.dataset.actSubmit === 'pin') submitPin(f.pin.value);
+    if (f.dataset.actSubmit === 'addWish') {
+      const name = f.name.value.trim(); if (!name) return;
+      create('wish', S.view.tripId, { name, kind: S.view.wishKind, memo: '', done: false, planIds: [], order: nextOrder('wish', S.view.tripId) });
+      render();
+      const i = document.querySelector('form[data-act-submit="addWish"] input'); if (i) i.focus();
+    }
+  });
+  $('#sheetbg').addEventListener('click', () => closeSheet());
+
+  // 날짜 좌우 넘기기 (손가락 / 트랙패드 / 키보드)
+  let tx = 0, ty = 0, tOk = false;
+  document.addEventListener('touchstart', e => {
+    const p = e.target.closest('#dayPanel');
+    tOk = !!p && !e.target.closest('input,textarea,select');
+    if (tOk) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (!tOk) return; tOk = false;
+    const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) goDay(S.view.day + (dx < 0 ? 1 : -1), dx < 0 ? 1 : -1);
+  }, { passive: true });
+  let wx = 0, wLock = 0;
+  document.addEventListener('wheel', e => {
+    if (!e.target.closest('#dayPanel') || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+    if (Date.now() < wLock) return;
+    wx += e.deltaX;
+    if (Math.abs(wx) > 90) { const s = wx > 0 ? 1 : -1; wx = 0; wLock = Date.now() + 600; goDay(S.view.day + s, s); }
+  }, { passive: true });
+  document.addEventListener('keydown', e => {
+    if (S.sheet || !S.view.tripId || S.view.sub !== 'plan' || e.target.closest('input,textarea,select')) return;
+    if (e.key === 'ArrowLeft') goDay(S.view.day - 1, -1);
+    if (e.key === 'ArrowRight') goDay(S.view.day + 1, 1);
+  });
+
+  // 연결 상태와 주기적 동기화
+  window.addEventListener('online', () => pull());
+  window.addEventListener('offline', () => setOnline(false));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') pull();
+    else { persistNow(); retryDirty(); }
+  });
+  window.addEventListener('pagehide', persistNow);
+  window.addEventListener('beforeunload', e => {
+    persistNow();
+    if (Object.keys(S.dirty).length && S.online) { e.preventDefault(); e.returnValue = ''; }
+  });
+  setInterval(() => { if (document.visibilityState === 'visible') pull(); }, 15000);
+  window.matchMedia('(min-width: 860px)').addEventListener('change', () => render());
+
+  // 시작
+  loadLocal();
+  for (const id of Object.keys(S.dirty)) S.seq[id] = 1;
+  render();
+  pull();
+
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => { });
+  }
+  window.__jigu = S; // 테스트용
+})();

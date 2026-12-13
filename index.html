@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#FBF8F1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="지구조각">
+  <title>지구조각</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="pin" hidden></div>
+
+  <div id="app" hidden>
+    <header id="top">
+      <button id="back" class="icon" data-act="back" hidden aria-label="뒤로">‹</button>
+      <div id="title">지구조각 🌏</div>
+      <div class="top-r">
+        <span id="status" class="status"></span>
+        <button class="btn small" data-act="manualSave" title="지금 저장">💾 저장</button>
+        <button class="icon" data-act="openSettings" aria-label="설정">⚙︎</button>
+      </div>
+    </header>
+    <div id="offbar" hidden>📴 인터넷 연결이 없어요 · 마지막으로 불러온 내용을 보여주고 있어요 (수정은 연결된 뒤에)</div>
+    <main id="main"></main>
+    <nav id="nav">
+      <button data-act="tab" data-tab="trips">🗺<span>여행</span></button>
+      <button data-act="tab" data-tab="check">✅<span>체크리스트</span></button>
+      <button data-act="tab" data-tab="archive">📦<span>아카이브</span></button>
+    </nav>
+  </div>
+
+  <div id="sheetbg" hidden></div>
+  <div id="sheet" hidden></div>
+  <div id="modal" hidden></div>
+  <div id="toast"></div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

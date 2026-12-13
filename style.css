@@ -254,3 +254,19 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); f
 }
 .tinput { font-variant-numeric: tabular-nums; }
 .plans.wide .c-time input { width: 70px; text-align: center; }
+
+/* 편집창 정리 (휴대폰) */
+.fld input[type=checkbox] { width: 20px; height: 20px; padding: 0; border: 0; flex: none; margin: 0; }
+.fld input[type=date] { -webkit-appearance: none; appearance: none; min-height: 42px; display: block; }
+.fld input, .fld select, .fld textarea { font-size: 16px; } /* 아이폰 확대 방지 */
+.row2 > .fld { min-width: 0; }
+.linklist { gap: 0; padding: 4px 10px; }
+.lk-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--line2); cursor: pointer; }
+.lk-row:last-child { border-bottom: 0; }
+.lk-row span { flex: 1; min-width: 0; word-break: keep-all; overflow-wrap: anywhere; }
+.lgroup { padding-top: 8px; }
+@media (max-width: 420px) {
+  #sheet { padding-left: 14px; padding-right: 14px; }
+  .row2 { gap: 8px; }
+  .catbtn { font-size: 18px; padding: 5px 0; }
+}

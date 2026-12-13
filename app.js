@@ -1,7 +1,7 @@
 /* 지구조각 — 개인 여행 노트 */
 'use strict';
 (function () {
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.3';
   const API = String(window.JIGU_API || '').trim();
   const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
 
@@ -603,7 +603,7 @@
     // 위시 연결
     const ws = list('wish', t.id).sort(byOrder);
     const linked = w => S.sheet.draft ? (S.sheet.draft.wishIds || []).includes(w.id) : (w.data.planIds || []).includes(p.id);
-    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label><input type="checkbox" data-linkwish="${w.id}" ${linked(w) ? 'checked' : ''} ${ro ? 'disabled' : ''}> ${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
+    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label class="lk-row"><input type="checkbox" data-linkwish="${w.id}" ${linked(w) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</span></label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(p, 'delPlan');
   }
 
@@ -652,7 +652,7 @@
       const ps = plansOfDay(t.id, d);
       if (!ps.length) continue;
       pl += `<div class="lgroup">Day ${d + 1} · ${fmtMD(addDays(t.data.start, d))}</div>`;
-      pl += ps.map(p => `<label><input type="checkbox" data-linkplan="${p.id}" ${ids.includes(p.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}> ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</label>`).join('');
+      pl += ps.map(p => `<label class="lk-row"><input type="checkbox" data-linkplan="${p.id}" ${ids.includes(p.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span></label>`).join('');
     }
     h += `<div class="fld"><span>이걸 할 수 있는 일정</span>${pl ? `<div class="linklist">${pl}</div>` : '<div class="hint">일정 탭에서 먼저 일정을 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(w, 'delWish');
@@ -1062,7 +1062,12 @@
   pull();
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('sw.js').catch(() => { });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => { });
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloaded || Object.keys(S.dirty).length) return;
+      reloaded = true; persistNow(); location.reload();
+    });
   }
   window.__jigu = S; // 테스트용
 })();

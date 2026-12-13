@@ -131,7 +131,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 14px 14px calc(90px + var(--s
 .wx.done span { color: var(--sub); text-decoration: line-through; }
 
 /* 일정 표 (노트북) */
-.plans.wide .prow { display: grid; grid-template-columns: 250px 128px 1.3fr 1.3fr 1fr 70px; gap: 8px; align-items: center; cursor: default; padding: 6px 0; }
+.plans.wide .prow { display: grid; grid-template-columns: 170px 128px 1.3fr 1.3fr 1fr 70px; gap: 8px; align-items: center; cursor: default; padding: 6px 0; }
 .plans.wide .prow.head { font-size: 12px; color: var(--sub); border-bottom: 1px solid var(--line); padding-bottom: 6px; }
 .plans.wide input, .plans.wide select { width: 100%; border: 1px solid transparent; background: transparent; border-radius: 8px; padding: 6px 7px; min-width: 0; }
 .plans.wide input:hover, .plans.wide select:hover { border-color: var(--line); }
@@ -143,7 +143,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 14px 14px calc(90px + var(--s
 .route { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; }
 .route span { color: var(--sub); }
 .c-act { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
-.plans.wide .wexp { padding-left: 260px; }
+.plans.wide .wexp { padding-left: 180px; }
 
 /* 위시리스트 */
 .addline { display: flex; gap: 8px; margin-bottom: 12px; }
@@ -252,3 +252,5 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); f
   .top-r .btn.small { padding: 4px 8px; }
   .catgrid { grid-template-columns: repeat(4, 1fr); }
 }
+.tinput { font-variant-numeric: tabular-nums; }
+.plans.wide .c-time input { width: 70px; text-align: center; }

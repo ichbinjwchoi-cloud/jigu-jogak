@@ -1,7 +1,7 @@
 /* 지구조각 — 개인 여행 노트 */
 'use strict';
 (function () {
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const API = String(window.JIGU_API || '').trim();
   const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
 
@@ -50,6 +50,19 @@
   function fmtMD(s) { const d = parseD(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; }
   function today() { return ymd(new Date()); }
   function fmtTime(ms) { if (!ms) return '-'; const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+  // 시간 입력: 1430, 930, 9, 14:30, 9.5 → HH:MM (잘못되면 null)
+  function normTime(v) {
+    v = String(v || '').trim();
+    if (!v) return '';
+    let h, m;
+    const c = v.match(/^(\d{1,2})\s*[:.]\s*(\d{1,2})$/);
+    if (c) { h = +c[1]; m = +c[2]; }
+    else if (/^\d{1,4}$/.test(v)) { if (v.length <= 2) { h = +v; m = 0; } else { h = +v.slice(0, -2); m = +v.slice(-2); } }
+    else return null;
+    if (h > 23 || m > 59) return null;
+    return pad(h) + ':' + pad(m);
+  }
+  const timeAttrs = v => `type="text" inputmode="numeric" maxlength="5" placeholder="--:--" data-time="1" data-prev="${esc(v || '')}" autocomplete="off"`;
   const isWide = () => window.matchMedia('(min-width: 860px)').matches;
   const gmapSearch = q => 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
   const gmapRoute = (a, b, mode) => `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(a)}&destination=${encodeURIComponent(b)}&travelmode=${mode}`;
@@ -466,7 +479,7 @@
     else place = fi('place', '장소 이름');
     const link = placeLinks(t, p);
     return `<div class="pwrap"><div class="prow wide">
-      <div class="c-time"><input type="time" data-id="${p.id}" data-f="time" value="${esc(pd.time || '')}" ${dis}><span>~</span><input type="time" data-id="${p.id}" data-f="endTime" value="${esc(pd.endTime || '')}" ${dis}></div>
+      <div class="c-time"><input class="tinput" ${timeAttrs(pd.time)} data-id="${p.id}" data-f="time" value="${esc(pd.time || '')}" ${dis}><span>~</span><input class="tinput" ${timeAttrs(pd.endTime)} data-id="${p.id}" data-f="endTime" value="${esc(pd.endTime || '')}" ${dis}></div>
       <div><select data-id="${p.id}" data-f="cat" ${dis}>${CATS.map(c => `<option value="${c[0]}" ${pd.cat === c[0] ? 'selected' : ''}>${c[1]} ${c[2]}</option>`).join('')}</select></div>
       <div>${fi('title', '내용')}</div>
       <div class="c-place">${place}${link ? `<span class="lk">${link.replace(/>[^<]*<\/a>$/, '>' + (ROUTE.has(pd.cat) ? '🧭' : '📍') + '</a>')}</span>` : ''}</div>
@@ -558,6 +571,7 @@
   const ROflag = () => !canEdit() || (S.view.tripId && get(S.view.tripId) && get(S.view.tripId).data.done);
   function sfInput(tgt, f, label, ph, type, extra) {
     const v = tgt.data[f] ?? '';
+    if (type === 'time') return `<label class="fld"><span>${label}</span><input class="tinput" ${timeAttrs(v)} data-sf="${f}" value="${esc(v)}" ${ROflag() ? 'disabled' : ''}></label>`;
     return `<label class="fld"><span>${label}</span><input type="${type || 'text'}" data-sf="${f}" value="${esc(v)}" placeholder="${esc(ph || '')}" ${ROflag() ? 'disabled' : ''} ${extra || ''}></label>`;
   }
   function sfText(tgt, f, label, ph) {
@@ -966,12 +980,17 @@
   });
   document.addEventListener('input', e => {
     const el = e.target;
-    if (!TEXTY(el)) return;
+    if (!TEXTY(el) || el.dataset.time) return;
     if (el.dataset.f && el.dataset.id) update(el.dataset.id, { [el.dataset.f]: el.value });
     else if (el.dataset.sf && !['end', 'start', 'cities'].includes(el.dataset.sf)) sheetSet(el.dataset.sf, el.value);
   });
   document.addEventListener('change', e => {
     const el = e.target;
+    if (el.dataset.time) {
+      const n = normTime(el.value);
+      if (n === null) { toast('시간은 1430 또는 14:30처럼 입력해 주세요'); el.value = el.dataset.prev || ''; return; }
+      el.value = n; el.dataset.prev = n;
+    }
     if (el.dataset.f && el.dataset.id) {
       const v = el.type === 'checkbox' ? el.checked : el.value;
       update(el.dataset.id, { [el.dataset.f]: v }, el.type === 'checkbox' ? 300 : 1000);

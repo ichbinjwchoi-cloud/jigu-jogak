@@ -1,12 +1,12 @@
 /* 지구조각 — 개인 여행 노트 */
 'use strict';
 (function () {
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const API = String(window.JIGU_API || '').trim();
   const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
 
   // ───────── 저장소(이 기기) ─────────
-  const K = { store: 'jigu.v1.store', time: 'jigu.v1.serverTime', pin: 'jigu.v1.pin', dirty: 'jigu.v1.dirty', collapsed: 'jigu.v1.collapsed' };
+  const K = { store: 'jigu.v1.store', time: 'jigu.v1.serverTime', pin: 'jigu.v1.pin', dirty: 'jigu.v1.dirty', opened: 'jigu.v1.opened' };
   const ls = {
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 저장 공간 부족 등 */ } },
@@ -34,7 +34,7 @@
     dirty: {}, seq: {}, timers: {}, inflight: {}, force: {},
     serverTime: 0, lastSync: 0, online: navigator.onLine, lastErr: false,
     view: { tab: 'trips', tripId: null, sub: 'plan', day: 0, wishKind: 'buy' },
-    dayByTrip: {}, edit: false, collapsed: {}, expanded: new Set(),
+    dayByTrip: {}, edit: false, opened: {}, expanded: new Set(),
     sheet: null, conflicts: [], renderPending: false, slide: ''
   };
 
@@ -88,7 +88,7 @@
     for (const r of ls.get(K.store, [])) if (r && r.id) S.store.set(r.id, r);
     S.serverTime = ls.get(K.time, 0);
     S.dirty = ls.get(K.dirty, {});
-    S.collapsed = ls.get(K.collapsed, {});
+    S.opened = ls.get(K.opened, {});
   }
   let persistT;
   function persist() { clearTimeout(persistT); persistT = setTimeout(persistNow, 250); }
@@ -513,7 +513,7 @@
         : `<h3>${esc(b.data.name)}</h3>`;
       for (const g of groups) {
         const items = list('citem', g.id).sort(byOrder);
-        const col = !!S.collapsed[g.id];
+        const col = !S.opened[g.id]; // 기본은 닫힘
         h += `<div class="grp">`;
         h += ed
           ? `<div class="edrow grp-ed"><input data-id="${g.id}" data-f="name" value="${esc(g.data.name)}">${moveBtns(g)}</div>`
@@ -858,7 +858,7 @@
         if (j.ok) { for (const r of j.records) S.store.set(r.id, r); persist(); render(); toast('전체 해제했어요'); }
       } catch (e) { toast('연결이 안 돼서 해제하지 못했어요'); }
     },
-    collapse(el) { const id = el.dataset.id; S.collapsed[id] = !S.collapsed[id]; ls.set(K.collapsed, S.collapsed); render(); },
+    collapse(el) { const id = el.dataset.id; S.opened[id] = !S.opened[id]; ls.set(K.opened, S.opened); render(); },
     addCitem(el) { const r = create('citem', el.dataset.id, { name: '', checked: false, order: nextOrder('citem', el.dataset.id) }); render(); focusRec(r); },
     addCgroup(el) { const r = create('cgroup', el.dataset.id, { name: '새 소분류', order: nextOrder('cgroup', el.dataset.id) }); render(); focusRec(r); },
     addCbig() { const r = create('cbig', '', { name: '새 대분류', order: nextOrder('cbig', '') }); render(); focusRec(r); },

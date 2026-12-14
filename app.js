@@ -1,7 +1,7 @@
 /* 지구조각 — 개인 여행 노트 */
 'use strict';
 (function () {
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const API = String(window.JIGU_API || '').trim();
   const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
 
@@ -36,7 +36,7 @@
     serverTime: 0, lastSync: 0, online: navigator.onLine, lastErr: false,
     view: { tab: 'trips', tripId: null, sub: 'plan', day: 0, wishKind: 'buy' },
     dayByTrip: {}, edit: false, opened: {}, expanded: new Set(),
-    sheet: null, conflicts: [], renderPending: false, slide: '', walk: {}, geoBusy: {}, walkBusy: false, early: false
+    sheet: null, conflicts: [], renderPending: false, slide: '', walk: {}, geoBusy: {}, walkBusy: false, early: undefined, late: undefined
   };
 
   // ───────── 유틸 ─────────
@@ -63,6 +63,10 @@
     if (h > 23 || m > 59) return null;
     return pad(h) + ':' + pad(m);
   }
+  // 자정 넘은 일정은 24:00~29:59로 저장하고 화면에는 '다음날 01:30'처럼 표시
+  const isNext = t => !!t && +t.slice(0, 2) >= 24;
+  const showT = t => (isNext(t) ? pad(+t.slice(0, 2) - 24) + t.slice(2) : (t || ''));
+  const labelT = t => (isNext(t) ? '다음날 ' + showT(t) : (t || ''));
   const timeAttrs = v => `type="text" inputmode="numeric" maxlength="5" placeholder="--:--" data-time="1" data-prev="${esc(v || '')}" autocomplete="off"`;
   const isWide = () => window.matchMedia('(min-width: 860px)').matches;
   const gmapSearch = q => 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
@@ -442,12 +446,17 @@
   function timeGrid(t, d, ro) {
     const plans = plansOfDay(t.id, d);
     const untimed = plans.filter(p => hourOf(p) === null);
-    let h0 = S.early ? 0 : 6, h1 = 23;
-    for (const p of plans) { const hr = hourOf(p); if (hr !== null) h0 = Math.min(h0, hr); }
+    const inRange = (a, b) => plans.filter(p => { const hr = hourOf(p); return hr !== null && hr >= a && hr <= b; });
+    const earlyN = inRange(0, 5).length, lateN = inRange(24, 29).length;
+    const earlyOpen = S.early ?? earlyN > 0, lateOpen = S.late ?? lateN > 0;
+    const rows = (a, b, lbl) => { let x = ''; for (let hr = a; hr <= b; hr++) x += gridRow(t, String(hr), lbl(hr), plans.filter(p => hourOf(p) === hr), ro); return x; };
     let h = `<div class="tgrid ${ro ? 'ro' : ''}" id="tgrid">`;
-    if (h0 > 0) h += `<button class="early" data-act="early">▲ 0시 ~ ${h0 - 1}시 보기</button>`;
     if (untimed.length) h += gridRow(t, '', '시간 미정', untimed, ro);
-    for (let hr = h0; hr <= h1; hr++) h += gridRow(t, String(hr), pad(hr) + ':00', plans.filter(p => hourOf(p) === hr), ro);
+    h += `<button class="tgl" data-act="tglEarly">${earlyOpen ? '▲' : '▼'} 새벽 0시 ~ 5시${earlyN ? ` <b>${earlyN}</b>` : ''} <small>${earlyOpen ? '접기' : '펼치기'}</small></button>`;
+    if (earlyOpen) h += rows(0, 5, hr => pad(hr) + ':00');
+    h += rows(6, 23, hr => pad(hr) + ':00');
+    h += `<button class="tgl" data-act="tglLate">${lateOpen ? '▲' : '▼'} 자정 이후 · 다음날 0시 ~ 5시${lateN ? ` <b>${lateN}</b>` : ''} <small>${lateOpen ? '접기' : '펼치기'}</small></button>`;
+    if (lateOpen) h += rows(24, 29, hr => `<span class="nx">다음날</span>${pad(hr - 24)}:00`);
     return h + `</div><div class="hint center">빈 칸을 누르면 그 시간에 일정이 추가돼요 · 시간(왼쪽)을 누르면 분까지 직접 입력 · ⠿ 를 끌어서 옮기기</div>`;
   }
 
@@ -493,7 +502,7 @@
     return `<div class="pwrap" data-pid="${p.id}"><div class="pcard cat-${esc(pd.cat || 'sight')}" data-act="openPlan" data-id="${p.id}">
       ${ro ? '' : `<span class="handle" data-drag="${p.id}" aria-label="끌어서 옮기기">⠿</span>`}
       <div class="pbody">
-        <div class="ptitle"><span class="cat">${c.icon}</span>${pd.time ? `<span class="ptm">${esc(pd.time)}${pd.endTime ? '~' + esc(pd.endTime) : ''}</span>` : ''}${esc(pd.title || c.name)}</div>
+        <div class="ptitle"><span class="cat">${c.icon}</span>${pd.time ? `<span class="ptm">${isNext(pd.time) ? '<i>다음날</i> ' : ''}${esc(showT(pd.time))}${pd.endTime ? '~' + esc(pd.endTime) : ''}</span>` : ''}${esc(pd.title || c.name)}</div>
         ${links ? `<div class="psub">${links}</div>` : ''}
         ${pd.memo ? `<div class="pmemo">${esc(pd.memo)}</div>` : ''}
       </div>
@@ -517,7 +526,7 @@
   }
 
   function planChip(p) {
-    return `<span class="pchip" data-act="gotoPlan" data-id="${p.id}">Day${(p.data.day || 0) + 1} ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span>`;
+    return `<span class="pchip" data-act="gotoPlan" data-id="${p.id}">Day${(p.data.day || 0) + 1} ${esc(labelT(p.data.time))} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span>`;
   }
 
   function wishItem(t, w, ro) {
@@ -735,13 +744,17 @@
     let h = `<h3>${S.sheet.draft ? '일정 추가' : '일정'}</h3>`;
     const src = pd.placeId && get(pd.placeId);
     if (src && isVisible(src)) h += `<div class="fromplace">📍 가고 싶은 곳 「${esc(src.data.name)}」에서 추가한 일정</div>`;
-    h += `<div class="row2">${sfInput(p, 'time', '시간', '', 'time')}${sfInput(p, 'endTime', '종료 시간 (선택)', '', 'time')}</div>`;
+    const st = showT(pd.time);
+    h += `<div class="row2"><div class="fld"><span>시간</span><input class="tinput" ${timeAttrs(st)} data-sf="time" value="${esc(st)}" ${ro ? 'disabled' : ''}>
+        <label class="nextday"><input type="checkbox" data-nextday="1" ${isNext(pd.time) ? 'checked' : ''} ${ro ? 'disabled' : ''}> 다음날 새벽(자정 이후)</label></div>
+      ${sfInput(p, 'endTime', '종료 시간 (선택)', '', 'time')}</div>`;
     h += `<div class="fld"><span>카테고리</span><div class="catgrid">${CATS.map(c => `<button class="catbtn ${pd.cat === c[0] ? 'on' : ''}" data-act="setCat" data-v="${c[0]}" ${ro ? 'disabled' : ''}>${c[1]}<small>${c[2]}</small></button>`).join('')}</div></div>`;
     h += sfInput(p, 'title', '내용', '예: 아사쿠사 산책', 'text', 'autofocus');
     if (ROUTE.has(pd.cat)) {
       h += `<div class="row2">${sfInput(p, 'from', '출발지', '예: 도쿄역')}${sfInput(p, 'to', '도착지', '예: 시부야역')}</div>`;
       h += `<div class="hint">출발지와 도착지를 적으면 구글맵 길찾기 링크가 만들어져요.</div>`;
     } else if (!NOPLACE.has(pd.cat)) {
+      h += placePicker(t, p, ro);
       h += sfInput(p, 'place', '장소 이름', '이름만 적어도 구글맵에서 찾아줘요');
       h += sfInput(p, 'placeUrl', '구글맵 링크 (선택)', '구글맵 공유 링크 붙여넣기', 'url');
     }
@@ -756,6 +769,20 @@
     const viaPlace = w => pd.placeId && (w.data.placeIds || []).includes(pd.placeId);
     h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label class="lk-row"><input type="checkbox" data-linkwish="${w.id}" ${linked(w) || viaPlace(w) ? 'checked' : ''} ${ro || viaPlace(w) ? 'disabled' : ''}><span>${WISH[wkind(w)].icon} ${esc(w.data.name)}${viaPlace(w) ? ' <small class="muted">(장소에 연결됨)</small>' : ''}</span></label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(p, 'delPlan');
+  }
+
+  // 일정 편집창에서 가고 싶은 곳 고르기 / 새로 저장
+  function placePicker(t, p, ro) {
+    const pd = p.data;
+    const places = list('wish', t.id).filter(w => wkind(w) === 'place').sort(byOrder);
+    const ready = places.filter(w => w.data.geoKey === placeKey(t, w) && typeof w.data.lat === 'number');
+    const gi = new Map(); groupPlaces(ready).groups.forEach((g, i) => g.forEach(w => gi.set(w.id, i + 1)));
+    let h = `<div class="fld"><span>📍 가고 싶은 곳에서 고르기</span>`;
+    if (places.length) {
+      h += `<div class="pickchips">${places.map(w => `<button class="pick ${pd.placeId === w.id ? 'on' : ''}" data-act="pickPlace" data-id="${w.id}" ${ro ? 'disabled' : ''}>${esc(w.data.name)}${gi.has(w.id) ? `<small>묶음${gi.get(w.id)}</small>` : ''}${plansOfPlace(t.id, w.id).filter(x => x.id !== p.id).length ? '<small>✓일정</small>' : ''}</button>`).join('')}</div>`;
+    } else h += `<div class="hint">아직 가고 싶은 곳이 없어요.</div>`;
+    if (!ro && !pd.placeId && (pd.place || '').trim()) h += `<button class="btn small ghost" data-act="saveAsPlace">＋ 「${esc(pd.place.trim())}」을 가고 싶은 곳에도 저장</button>`;
+    return h + `</div>`;
   }
 
   function tripSheet(t) {
@@ -808,7 +835,7 @@
       const ps = plansOfDay(t.id, d);
       if (!ps.length) continue;
       pl += `<div class="lgroup">Day ${d + 1} · ${fmtMD(addDays(t.data.start, d))}</div>`;
-      pl += ps.map(p => `<label class="lk-row"><input type="checkbox" data-linkplan="${p.id}" ${ids.includes(p.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span></label>`).join('');
+      pl += ps.map(p => `<label class="lk-row"><input type="checkbox" data-linkplan="${p.id}" ${ids.includes(p.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${esc(labelT(p.data.time))} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span></label>`).join('');
     }
     h += `<div class="fld"><span>이걸 할 수 있는 일정</span>${pl ? `<div class="linklist">${pl}</div>` : '<div class="hint">일정 탭에서 먼저 일정을 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(w, 'delWish');
@@ -860,7 +887,7 @@
   function recLabel(r) {
     const d = r.data || {};
     let name = d.title || d.name || '';
-    if (r.type === 'plan') name = `${(CAT[d.cat] || CAT.sight).icon} ${d.time || ''} ${d.title || ''}`;
+    if (r.type === 'plan') name = `${(CAT[d.cat] || CAT.sight).icon} ${labelT(d.time)} ${d.title || ''}`;
     const trip = (r.type === 'plan' || r.type === 'stay' || r.type === 'wish') && get(r.parent);
     return `${name || '(이름 없음)'}${trip ? ` · ${trip.data.title || ''}` : ''}`;
   }
@@ -991,7 +1018,26 @@
       const hr = +el.dataset.v;
       openSheet({ kind: 'plan', focus: el.dataset.focus || 'title', draft: { data: { day: S.view.day, cat: 'sight', time: pad(hr) + ':00', endTime: '', title: '', memo: '', order: 0 }, wishIds: [] } });
     },
-    early() { S.early = true; render(); },
+    pickPlace(el) {
+      const w = get(el.dataset.id), tgt = sheetTarget(); if (!w || !tgt) return;
+      if (tgt.data.placeId === w.id) { sheetSet('placeId', '', 300); }
+      else {
+        sheetSet('placeId', w.id, 300);
+        sheetSet('place', w.data.name, 300);
+        sheetSet('placeUrl', w.data.placeUrl || '', 300);
+        if (!(tgt.data.title || '').trim()) sheetSet('title', w.data.name, 300);
+      }
+      renderSheet(); render();
+    },
+    saveAsPlace() {
+      const tgt = sheetTarget(), t = curTrip(); if (!tgt || !t) return;
+      const name = (tgt.data.place || '').trim(); if (!name) return;
+      const w = create('wish', t.id, { name, kind: 'place', memo: '', done: false, planIds: [], placeUrl: tgt.data.placeUrl || '', city: cityOf(t, tgt.data.day || 0), order: nextOrder('wish', t.id) });
+      if (w) { sheetSet('placeId', w.id, 300); toast('가고 싶은 곳에 저장했어요'); }
+      renderSheet(); render();
+    },
+    tglEarly() { const t = curTrip(); const n = plansOfDay(t.id, S.view.day).filter(p => { const h = hourOf(p); return h !== null && h < 6; }).length; S.early = !(S.early ?? n > 0); render(); },
+    tglLate() { const t = curTrip(); const n = plansOfDay(t.id, S.view.day).filter(p => hourOf(p) >= 24).length; S.late = !(S.late ?? n > 0); render(); },
     placeToPlan(el, ev) {
       if (ev) ev.stopPropagation();
       const w = get(el.dataset.id), t = curTrip(); if (!w || !t) return;
@@ -1111,6 +1157,13 @@
       }
       requestRender(); return;
     }
+    if (el.dataset.nextday) {
+      const cur = tgt.data.time || '';
+      const base = cur ? pad(+cur.slice(0, 2) % 24) + cur.slice(2) : '';
+      if (el.checked && base && +base.slice(0, 2) > 5) { el.checked = false; toast('다음날 새벽은 0시~5시만 고를 수 있어요'); return; }
+      sheetSet('time', base && el.checked ? pad(+base.slice(0, 2) + 24) + base.slice(2) : base, 300);
+      requestRender(); return;
+    }
     if (el.dataset.linkplace) {
       const ids = new Set(tgt.data.placeIds || []); el.checked ? ids.add(el.dataset.linkplace) : ids.delete(el.dataset.linkplace);
       sheetSet('placeIds', [...ids], 300); requestRender(); return;
@@ -1157,7 +1210,15 @@
         requestRender(); return;
       }
     }
-    if (s.kind === 'plan' && f === 'time') { sheetSet('time', v, 300); sheetSet('order', v ? +v.slice(3, 5) : 0, 300); requestRender(); return; }
+    if (s.kind === 'plan' && f === 'time') {
+      const nx = el.closest('.fld').querySelector('[data-nextday]');
+      let t2 = v;
+      if (v && nx && nx.checked) {
+        if (+v.slice(0, 2) <= 5) t2 = pad(+v.slice(0, 2) + 24) + v.slice(2);
+        else { nx.checked = false; toast('다음날 새벽은 0시~5시만 고를 수 있어요'); }
+      }
+      sheetSet('time', t2, 300); sheetSet('order', v ? +v.slice(3, 5) : 0, 300); requestRender(); return;
+    }
     if (s.kind === 'plan' && f === 'day') { sheetSet('day', +v, 300); S.view.day = +v; render(); requestRender(); return; }
     if (s.kind === 'stay' && (f === 'inDay' || f === 'outDay')) {
       const n = +v;
@@ -1199,7 +1260,7 @@
       if (el.type === 'checkbox') render(); else requestRender();
       return;
     }
-    if (el.closest('#sheet') && (el.dataset.sf || el.dataset.linkwish || el.dataset.linkplan || el.dataset.linkplace || el.dataset.placewish || el.dataset.daycity != null)) { sheetChange(el); return; }
+    if (el.closest('#sheet') && (el.dataset.sf || el.dataset.linkwish || el.dataset.linkplan || el.dataset.linkplace || el.dataset.placewish || el.dataset.nextday || el.dataset.daycity != null)) { sheetChange(el); return; }
     if (el.dataset.actChange === 'dayCity') {
       const t = curTrip(); const dc = (t.data.dayCities || []).slice(); dc[S.view.day] = el.value;
       update(t.id, { dayCities: dc }, 300); render();
@@ -1294,7 +1355,8 @@
       patch.time = pad(hour) + ':' + mm;
       if (p.data.endTime && oldH !== null) { // 종료 시간도 같은 만큼 옮김
         const e = (+p.data.endTime.slice(0, 2) + hour - oldH) * 60 + +p.data.endTime.slice(3, 5);
-        patch.endTime = e >= 0 && e < 24 * 60 ? pad(Math.floor(e / 60)) + ':' + pad(e % 60) : '';
+        const e2 = ((e % 1440) + 1440) % 1440;
+        patch.endTime = pad(Math.floor(e2 / 60)) + ':' + pad(e2 % 60);
       }
     }
     update(id, patch, 300);

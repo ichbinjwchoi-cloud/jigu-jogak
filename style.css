@@ -312,3 +312,16 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); f
 .geo.bad { color: var(--warn); }
 .maplink { font-size: 14px; }
 .pchip.place { background: #EEF3EA; }
+
+/* 시간표 위·아래 펼치기 */
+.tgl { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; border: 0; border-bottom: 1px solid var(--line2); background: #F6F1E8; color: var(--sub); font-size: 12.5px; padding: 7px 0; }
+.tgl b { background: var(--accent); color: #fff; border-radius: 99px; padding: 0 7px; font-size: 11.5px; }
+.tgl small { opacity: .7; }
+.tlabel .nx { display: block; font-size: 10px; line-height: 1.1; }
+.ptm i { font-style: normal; font-size: 11px; background: #EDE6F3; color: #7C6690; border-radius: 6px; padding: 0 4px; }
+.nextday { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--sub); margin-top: 6px; }
+.pickchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.pick { border: 1px solid var(--line); background: var(--card); border-radius: 99px; padding: 6px 12px; font-size: 14px; display: inline-flex; align-items: center; gap: 5px; }
+.pick small { font-size: 11px; color: var(--sub); background: var(--line2); border-radius: 6px; padding: 0 4px; }
+.pick.on { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+#sheet .btn.ghost.small { margin-top: 8px; align-self: flex-start; }

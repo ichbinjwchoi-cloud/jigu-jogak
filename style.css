@@ -270,3 +270,45 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); f
   .row2 { gap: 8px; }
   .catbtn { font-size: 18px; padding: 5px 0; }
 }
+
+/* ── 1시간 단위 시간표 ── */
+.tgrid { border-top: 1px solid var(--line2); margin-top: 4px; }
+.trow { display: flex; min-height: 40px; border-bottom: 1px solid var(--line2); }
+.trow.over { background: #FBF3EC; }
+.tlabel { width: 52px; flex: none; font-size: 12.5px; color: var(--sub); padding: 7px 0 0; font-variant-numeric: tabular-nums; cursor: pointer; border-right: 1px solid var(--line2); }
+.trow[data-hour=""] .tlabel { cursor: default; font-size: 11.5px; }
+.tcell { flex: 1; min-width: 0; padding: 4px 0 4px 8px; display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
+.tgrid.ro .tlabel, .tgrid.ro .tcell { cursor: default; }
+.tcell:empty::after { content: ""; display: block; height: 30px; }
+.early { border: 0; background: none; color: var(--sub); font-size: 12.5px; padding: 6px 0; width: 100%; }
+.hint.center { text-align: center; }
+.pcard { display: flex; align-items: flex-start; gap: 8px; background: #FBF7F0; border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 7px 9px; cursor: pointer; }
+.pcard.cat-flight, .pcard.cat-transit, .pcard.cat-taxi { border-left-color: #8FAFC4; }
+.pcard.cat-food, .pcard.cat-cafe { border-left-color: #D9A85B; }
+.pcard.cat-shop { border-left-color: #B99BC4; }
+.pcard.cat-sight { border-left-color: #8DB07F; }
+.pcard .pbody { flex: 1; min-width: 0; }
+.pcard .ptitle { font-weight: 600; font-size: 14.5px; }
+.ptm { font-size: 12.5px; color: var(--sub); font-weight: 600; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.handle { flex: none; touch-action: none; cursor: grab; color: #B8AE9F; font-size: 18px; line-height: 1; padding: 2px 2px 6px; user-select: none; -webkit-user-select: none; }
+.pwrap { border: 0; }
+.pwrap.dragging { opacity: .3; }
+.pwrap.ghost { position: fixed; z-index: 80; pointer-events: none; opacity: .95; box-shadow: 0 8px 24px rgba(0,0,0,.18); border-radius: 10px; }
+.dropline { height: 3px; border-radius: 3px; background: var(--accent); margin: 1px 0; }
+.wexp { padding: 6px 0 4px 26px; }
+.fromplace { font-size: 13px; background: var(--line2); border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; }
+
+/* ── 가고 싶은 곳 ── */
+.seg.three button { font-size: 13px; padding: 6px 2px; }
+.pgroup { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 4px 14px; margin-bottom: 12px; }
+.pgroup:not(.solo) { border-color: #DCCBB8; }
+.pg-head { font-weight: 700; font-size: 14px; padding: 10px 0 4px; color: var(--accent); }
+.pg-head small { color: var(--sub); font-weight: 400; }
+.pgroup.solo .pg-head { color: var(--sub); }
+.witem.place .btn.small { align-self: center; }
+.walkgap { font-size: 12px; color: var(--sub); padding: 2px 0 0 30px; }
+.geo { display: block; font-size: 12px; margin-top: 2px; }
+.geo.wait { color: var(--sub); }
+.geo.bad { color: var(--warn); }
+.maplink { font-size: 14px; }
+.pchip.place { background: #EEF3EA; }

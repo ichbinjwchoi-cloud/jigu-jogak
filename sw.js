@@ -1,5 +1,5 @@
 // 지구조각 — 오프라인에서도 앱 화면을 열 수 있게 파일을 기기에 보관
-const CACHE = 'jigu-v4';
+const CACHE = 'jigu-v5';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

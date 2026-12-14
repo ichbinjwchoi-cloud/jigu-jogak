@@ -1,12 +1,12 @@
 /* 지구조각 — 개인 여행 노트 */
 'use strict';
 (function () {
-  const VERSION = '1.0.3';
+  const VERSION = '1.1.0';
   const API = String(window.JIGU_API || '').trim();
   const API_READY = /^https:\/\//.test(API) || /^http:\/\/localhost/.test(API);
 
   // ───────── 저장소(이 기기) ─────────
-  const K = { store: 'jigu.v1.store', time: 'jigu.v1.serverTime', pin: 'jigu.v1.pin', dirty: 'jigu.v1.dirty', opened: 'jigu.v1.opened' };
+  const K = { walk: 'jigu.v1.walk', store: 'jigu.v1.store', time: 'jigu.v1.serverTime', pin: 'jigu.v1.pin', dirty: 'jigu.v1.dirty', opened: 'jigu.v1.opened' };
   const ls = {
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 저장 공간 부족 등 */ } },
@@ -18,7 +18,8 @@
   const CAT = Object.fromEntries(CATS.map(c => [c[0], { icon: c[1], name: c[2] }]));
   const ROUTE = new Set(['transit', 'taxi']);
   const NOPLACE = new Set(['flight']);
-  const WISH = { buy: { icon: '🛍', name: '사올 것' }, eat: { icon: '🍜', name: '먹을 것' } };
+  const WISH = { buy: { icon: '🛍', name: '사올 것' }, eat: { icon: '🍜', name: '먹을 것' }, place: { icon: '📍', name: '가고 싶은 곳' } };
+  const WALK_LIMIT = 15; // 도보 묶음 기준(분)
   const WD = ['일', '월', '화', '수', '목', '금', '토'];
   const TYPE_NAME = { trip: '여행', plan: '일정', stay: '숙소', wish: '위시', cbig: '대분류', cgroup: '소분류', citem: '준비물' };
   const FIELD_NAME = {
@@ -35,7 +36,7 @@
     serverTime: 0, lastSync: 0, online: navigator.onLine, lastErr: false,
     view: { tab: 'trips', tripId: null, sub: 'plan', day: 0, wishKind: 'buy' },
     dayByTrip: {}, edit: false, opened: {}, expanded: new Set(),
-    sheet: null, conflicts: [], renderPending: false, slide: ''
+    sheet: null, conflicts: [], renderPending: false, slide: '', walk: {}, geoBusy: {}, walkBusy: false, early: false
   };
 
   // ───────── 유틸 ─────────
@@ -91,9 +92,21 @@
     return ta.localeCompare(tb) || (a.data.created || 0) - (b.data.created || 0);
   };
   const get = id => S.store.get(id);
-  function plansOfDay(tripId, d) { return list('plan', tripId).filter(p => (p.data.day || 0) === d).sort(byTime); }
+  const wkind = w => (w.data.kind === 'eat' || w.data.kind === 'place') ? w.data.kind : 'buy';
+  const hourOf = p => (p.data.time ? +p.data.time.slice(0, 2) : null);
+  const okey = p => (p.data.order ?? (p.data.time ? +p.data.time.slice(3, 5) : 0));
+  const bySlot = (a, b) => {
+    const ha = hourOf(a), hb = hourOf(b);
+    if (ha !== hb) return (ha ?? -1) - (hb ?? -1);
+    return okey(a) - okey(b) || (a.data.created || 0) - (b.data.created || 0);
+  };
+  function plansOfDay(tripId, d) { return list('plan', tripId).filter(p => (p.data.day || 0) === d).sort(bySlot); }
+  function plansOfPlace(tripId, placeId) { return list('plan', tripId).filter(p => p.data.placeId === placeId).sort((a, b) => (a.data.day - b.data.day) || bySlot(a, b)); }
   function staysOfDay(tripId, d) { return list('stay', tripId).filter(s => s.data.inDay <= d && d <= s.data.outDay).sort((a, b) => a.data.inDay - b.data.inDay); }
-  function wishesOfPlan(tripId, planId) { return list('wish', tripId).filter(w => (w.data.planIds || []).includes(planId)); }
+  function wishesOfPlan(tripId, planId) {
+    const p = get(planId), pl = p && p.data.placeId;
+    return list('wish', tripId).filter(w => wkind(w) !== 'place' && ((w.data.planIds || []).includes(planId) || (pl && (w.data.placeIds || []).includes(pl))));
+  }
   function cityOf(trip, d) { const dc = trip.data.dayCities || []; return dc[d] || (trip.data.cities || [])[0] || ''; }
 
   // ───────── 이 기기 저장 ─────────
@@ -102,6 +115,7 @@
     S.serverTime = ls.get(K.time, 0);
     S.dirty = ls.get(K.dirty, {});
     S.opened = ls.get(K.opened, {});
+    S.walk = ls.get(K.walk, {});
   }
   let persistT;
   function persist() { clearTimeout(persistT); persistT = setTimeout(persistNow, 250); }
@@ -266,7 +280,7 @@
   // ───────── 렌더링 ─────────
   function editingFocus() {
     const a = document.activeElement;
-    return a && a.matches && a.matches('input:not([type=checkbox]),textarea,select') && a.closest('#main,#sheet');
+    return a && a.matches && a.matches('input:not([type=checkbox]),textarea,select') && a.closest('#main,#sheet') && !a.closest('.addline');
   }
   // 입력 중이거나 누르는 중에는 화면을 다시 그리지 않음 (탭한 버튼·칸이 사라지는 것 방지)
   let rT = null;
@@ -293,7 +307,10 @@
     document.body.classList.toggle('ro', !canEdit());
     $('#app').hidden = false; $('#pin').hidden = true;
     renderStatus();
+    // 위시 추가 칸에 입력 중이면 다시 그린 뒤에도 그대로 이어서 입력
+    const a = document.activeElement, keep = a && a.closest && a.closest('.addline') ? { v: a.value, s: a.selectionStart } : null;
     renderMain();
+    if (keep) { const i = document.querySelector('.addline input'); if (i) { i.value = keep.v; i.focus(); try { i.setSelectionRange(keep.s, keep.s); } catch (e) { } } }
     renderNav();
     renderSheet();
   }
@@ -325,6 +342,7 @@
       const t = get(S.view.tripId);
       if (!t || !isVisible(t)) { S.view.tripId = null; return renderMain(); }
       m.innerHTML = tripView(t);
+      if (S.view.sub === 'wish' && S.view.wishKind === 'place') setTimeout(geoSweep, 0);
       return;
     }
     if (S.view.tab === 'trips') m.innerHTML = tripsView(false);
@@ -415,17 +433,29 @@
     }
     if (!ro) h += `<button class="btn ghost small" data-act="newStay">+ 숙소</button>`;
     h += '</div>';
-    // 일정
-    const plans = plansOfDay(t.id, d);
-    const wide = isWide();
-    h += `<div class="plans ${wide ? 'wide' : ''}">`;
-    if (wide && plans.length) h += `<div class="prow head"><div>시간</div><div>분류</div><div>내용</div><div>장소</div><div>메모</div><div></div></div>`;
-    for (const p of plans) h += wide ? planRowWide(t, p, ro) : planRow(t, p);
-    if (!plans.length) h += `<div class="empty small">이 날 일정이 아직 없어요.</div>`;
-    h += '</div>';
-    if (!ro) h += `<button class="btn primary wide-btn" data-act="newPlan">+ 일정 추가</button>`;
+    // 일정: 1시간 단위 시간표
+    h += timeGrid(t, d, ro);
     h += `</div><button class="arrow r" data-act="dayStep" data-v="1" ${d === n - 1 ? 'disabled' : ''}>›</button></div>`;
     return h;
+  }
+
+  function timeGrid(t, d, ro) {
+    const plans = plansOfDay(t.id, d);
+    const untimed = plans.filter(p => hourOf(p) === null);
+    let h0 = S.early ? 0 : 6, h1 = 23;
+    for (const p of plans) { const hr = hourOf(p); if (hr !== null) h0 = Math.min(h0, hr); }
+    let h = `<div class="tgrid ${ro ? 'ro' : ''}" id="tgrid">`;
+    if (h0 > 0) h += `<button class="early" data-act="early">▲ 0시 ~ ${h0 - 1}시 보기</button>`;
+    if (untimed.length) h += gridRow(t, '', '시간 미정', untimed, ro);
+    for (let hr = h0; hr <= h1; hr++) h += gridRow(t, String(hr), pad(hr) + ':00', plans.filter(p => hourOf(p) === hr), ro);
+    return h + `</div><div class="hint center">빈 칸을 누르면 그 시간에 일정이 추가돼요 · 시간(왼쪽)을 누르면 분까지 직접 입력 · ⠿ 를 끌어서 옮기기</div>`;
+  }
+
+  function gridRow(t, hour, label, items, ro) {
+    return `<div class="trow" data-hour="${hour}">
+      <div class="tlabel" ${hour !== '' && !ro ? `data-act="newAt" data-v="${hour}" data-focus="time"` : ''}>${label}</div>
+      <div class="tcell" ${hour !== '' && !ro ? `data-act="newAt" data-v="${hour}"` : ''}>${items.map(p => planCard(t, p, ro)).join('')}</div>
+    </div>`;
   }
 
   function placeLinks(t, p) {
@@ -457,34 +487,17 @@
       <span>${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</span></label>`).join('')}</div>`;
   }
 
-  function planRow(t, p) {
+  function planCard(t, p, ro) {
     const pd = p.data, c = CAT[pd.cat] || CAT.sight;
-    return `<div class="pwrap"><div class="prow" data-act="openPlan" data-id="${p.id}">
-      <div class="ptime">${esc(pd.time || '')}${pd.endTime ? `<small>~${esc(pd.endTime)}</small>` : ''}</div>
+    const links = placeLinks(t, p);
+    return `<div class="pwrap" data-pid="${p.id}"><div class="pcard cat-${esc(pd.cat || 'sight')}" data-act="openPlan" data-id="${p.id}">
+      ${ro ? '' : `<span class="handle" data-drag="${p.id}" aria-label="끌어서 옮기기">⠿</span>`}
       <div class="pbody">
-        <div class="ptitle"><span class="cat">${c.icon}</span>${esc(pd.title || c.name)}</div>
-        ${placeLinks(t, p) ? `<div class="psub">${placeLinks(t, p)}</div>` : ''}
+        <div class="ptitle"><span class="cat">${c.icon}</span>${pd.time ? `<span class="ptm">${esc(pd.time)}${pd.endTime ? '~' + esc(pd.endTime) : ''}</span>` : ''}${esc(pd.title || c.name)}</div>
+        ${links ? `<div class="psub">${links}</div>` : ''}
         ${pd.memo ? `<div class="pmemo">${esc(pd.memo)}</div>` : ''}
       </div>
       ${wishBadges(t, p)}
-    </div>${wishExpand(t, p)}</div>`;
-  }
-
-  function planRowWide(t, p, ro) {
-    const pd = p.data, dis = ro ? 'disabled' : '';
-    const fi = (f, ph, cls) => `<input class="${cls || ''}" data-id="${p.id}" data-f="${f}" value="${esc(pd[f] || '')}" placeholder="${ph}" ${dis}>`;
-    let place;
-    if (ROUTE.has(pd.cat)) place = `<div class="route">${fi('from', '출발')}<span>→</span>${fi('to', '도착')}</div>`;
-    else if (NOPLACE.has(pd.cat)) place = '<div class="muted">—</div>';
-    else place = fi('place', '장소 이름');
-    const link = placeLinks(t, p);
-    return `<div class="pwrap"><div class="prow wide">
-      <div class="c-time"><input class="tinput" ${timeAttrs(pd.time)} data-id="${p.id}" data-f="time" value="${esc(pd.time || '')}" ${dis}><span>~</span><input class="tinput" ${timeAttrs(pd.endTime)} data-id="${p.id}" data-f="endTime" value="${esc(pd.endTime || '')}" ${dis}></div>
-      <div><select data-id="${p.id}" data-f="cat" ${dis}>${CATS.map(c => `<option value="${c[0]}" ${pd.cat === c[0] ? 'selected' : ''}>${c[1]} ${c[2]}</option>`).join('')}</select></div>
-      <div>${fi('title', '내용')}</div>
-      <div class="c-place">${place}${link ? `<span class="lk">${link.replace(/>[^<]*<\/a>$/, '>' + (ROUTE.has(pd.cat) ? '🧭' : '📍') + '</a>')}</span>` : ''}</div>
-      <div>${fi('memo', '메모')}</div>
-      <div class="c-act">${wishBadges(t, p)}<button class="icon" data-act="openPlan" data-id="${p.id}" title="자세히">⋯</button></div>
     </div>${wishExpand(t, p)}</div>`;
   }
 
@@ -492,22 +505,153 @@
   function wishView(t, ro) {
     const k = S.view.wishKind;
     const all = list('wish', t.id);
-    const items = all.filter(w => (w.data.kind === 'eat' ? 'eat' : 'buy') === k).sort(byOrder);
-    let h = `<div class="seg small">${Object.entries(WISH).map(([key, v]) => `<button class="${k === key ? 'on' : ''}" data-act="wishKind" data-v="${key}">${v.icon} ${v.name} <small>${all.filter(w => (w.data.kind === 'eat' ? 'eat' : 'buy') === key).length}</small></button>`).join('')}</div>`;
-    if (!ro) h += `<form class="addline" data-act-submit="addWish"><input name="name" placeholder="${WISH[k].icon} ${k === 'eat' ? '먹어보고 싶은 음식' : '사오고 싶은 물건'} 입력 후 Enter" autocomplete="off"><button class="btn primary">추가</button></form>`;
+    const items = all.filter(w => wkind(w) === k).sort(byOrder);
+    let h = `<div class="seg small three">${Object.entries(WISH).map(([key, v]) => `<button class="${k === key ? 'on' : ''}" data-act="wishKind" data-v="${key}">${v.icon} ${v.name} <small>${all.filter(w => wkind(w) === key).length}</small></button>`).join('')}</div>`;
+    const ph = { buy: '사오고 싶은 물건', eat: '먹어보고 싶은 음식', place: '가고 싶은 곳 이름' }[k];
+    if (!ro) h += `<form class="addline" data-act-submit="addWish"><input name="name" placeholder="${WISH[k].icon} ${ph} 입력 후 Enter" autocomplete="off"><button class="btn primary">추가</button></form>`;
+    if (k === 'place') return h + placeList(t, items, ro);
     h += '<div class="wlist">';
     if (!items.length) h += `<div class="empty small">아직 없어요.</div>`;
-    for (const w of items) {
-      const plans = (w.data.planIds || []).map(get).filter(p => p && isVisible(p)).sort((a, b) => (a.data.day - b.data.day) || byTime(a, b));
-      h += `<div class="witem ${w.data.done ? 'done' : ''}">
-        <input type="checkbox" data-id="${w.id}" data-f="done" ${w.data.done ? 'checked' : ''} ${ro ? 'disabled' : ''}>
-        <div class="wbody" data-act="openWish" data-id="${w.id}">
-          <div class="wname">${esc(w.data.name)}</div>
-          ${w.data.memo ? `<div class="pmemo">${esc(w.data.memo)}</div>` : ''}
-          ${plans.length ? `<div class="wplans">${plans.map(p => `<span class="pchip" data-act="gotoPlan" data-id="${p.id}">Day${(p.data.day || 0) + 1} ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span>`).join('')}</div>` : ''}
-        </div></div>`;
-    }
+    for (const w of items) h += wishItem(t, w, ro);
     return h + '</div>';
+  }
+
+  function planChip(p) {
+    return `<span class="pchip" data-act="gotoPlan" data-id="${p.id}">Day${(p.data.day || 0) + 1} ${esc(p.data.time || '')} ${(CAT[p.data.cat] || CAT.sight).icon} ${esc(p.data.title || '')}</span>`;
+  }
+
+  function wishItem(t, w, ro) {
+    const plans = (w.data.planIds || []).map(get).filter(p => p && isVisible(p)).sort((a, b) => (a.data.day - b.data.day) || bySlot(a, b));
+    const places = (w.data.placeIds || []).map(get).filter(x => x && isVisible(x));
+    return `<div class="witem ${w.data.done ? 'done' : ''}">
+      <input type="checkbox" data-id="${w.id}" data-f="done" ${w.data.done ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+      <div class="wbody" data-act="openWish" data-id="${w.id}">
+        <div class="wname">${esc(w.data.name)}</div>
+        ${w.data.memo ? `<div class="pmemo">${esc(w.data.memo)}</div>` : ''}
+        ${plans.length || places.length ? `<div class="wplans">${places.map(x => `<span class="pchip place" data-act="openWish" data-id="${x.id}">📍 ${esc(x.data.name)}</span>`).join('')}${plans.map(planChip).join('')}</div>` : ''}
+      </div></div>`;
+  }
+
+  // ── 가고 싶은 곳: 도보 15분 묶음 ──
+  function placeKey(t, w) { return [w.data.placeUrl || '', w.data.name || '', w.data.city || (t.data.cities || [])[0] || ''].join('|'); }
+  function placeUrl(t, w) {
+    if (w.data.placeUrl) return w.data.placeUrl;
+    return gmapSearch((w.data.name || '') + ' ' + (w.data.city || (t.data.cities || [])[0] || ''));
+  }
+  function distKm(a, b) {
+    const R = 6371, rad = x => x * Math.PI / 180;
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+    const q = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(q));
+  }
+  const wkey = (a, b) => { const k1 = a.lat.toFixed(5) + ',' + a.lng.toFixed(5), k2 = b.lat.toFixed(5) + ',' + b.lng.toFixed(5); return k1 < k2 ? k1 + '|' + k2 : k2 + '|' + k1; };
+  // 도보 시간(분): 구글 길찾기 결과, 없으면 undefined
+  function walkMin(a, b) {
+    const d = distKm(a.data, b.data);
+    if (d > 1.6) return 99; // 직선 1.6km 넘으면 15분 안에 못 감
+    const v = S.walk[wkey(a.data, b.data)];
+    return v === undefined ? undefined : (v === null ? Math.round(d * 1.3 / 0.08) : v);
+  }
+  function groupPlaces(places) {
+    const geo = places.filter(w => typeof w.data.lat === 'number');
+    const near = new Map(geo.map(w => [w.id, []]));
+    let missing = false;
+    for (let i = 0; i < geo.length; i++) for (let j = i + 1; j < geo.length; j++) {
+      const m = walkMin(geo[i], geo[j]);
+      if (m === undefined) { missing = true; continue; }
+      if (m <= WALK_LIMIT) { near.get(geo[i].id).push([geo[j], m]); near.get(geo[j].id).push([geo[i], m]); }
+    }
+    const used = new Set(), groups = [];
+    const order = geo.slice().sort((a, b) => near.get(b.id).length - near.get(a.id).length || byOrder(a, b));
+    for (const w of order) {
+      if (used.has(w.id)) continue;
+      const g = [w]; used.add(w.id);
+      for (const [x] of near.get(w.id).slice().sort((a, b) => a[1] - b[1])) {
+        if (used.has(x.id)) continue;
+        if (g.every(y => { const m = walkMin(x, y); return m !== undefined && m <= WALK_LIMIT; })) { g.push(x); used.add(x.id); }
+      }
+      groups.push(g);
+    }
+    return { groups: groups.filter(g => g.length > 1), singles: groups.filter(g => g.length === 1).map(g => g[0]), missing };
+  }
+
+  function placeList(t, items, ro) {
+    if (!items.length) return `<div class="wlist"><div class="empty small">가고 싶은 곳을 추가하면<br>걸어서 ${WALK_LIMIT}분 안에 있는 곳끼리 자동으로 묶어 줘요.</div></div>`;
+    const pending = items.filter(w => w.data.geoKey !== placeKey(t, w));
+    const failed = items.filter(w => w.data.geoKey === placeKey(t, w) && typeof w.data.lat !== 'number');
+    const ready = items.filter(w => w.data.geoKey === placeKey(t, w) && typeof w.data.lat === 'number');
+    const { groups, singles, missing } = groupPlaces(ready);
+    let h = '';
+    if (pending.length || missing) h += `<div class="hint center">🔎 구글 지도에서 위치와 도보 시간을 확인하는 중…</div>`;
+    groups.forEach((g, gi) => {
+      h += `<div class="pgroup"><div class="pg-head">🚶 도보 ${WALK_LIMIT}분 묶음 ${gi + 1} <small>${g.length}곳</small></div>`;
+      g.forEach((w, i) => { h += placeItem(t, w, ro, i ? walkMin(g[i - 1], w) : null); });
+      h += '</div>';
+    });
+    const rest = singles.concat(pending, failed).filter((w, i, a) => a.indexOf(w) === i);
+    if (rest.length) {
+      h += `<div class="pgroup solo">${groups.length ? `<div class="pg-head">따로 있는 곳</div>` : ''}`;
+      for (const w of rest) h += placeItem(t, w, ro, null);
+      h += '</div>';
+    }
+    return h;
+  }
+
+  function placeItem(t, w, ro, walk) {
+    const wd = w.data, key = placeKey(t, w);
+    const plans = plansOfPlace(t.id, w.id);
+    const wishes = list('wish', t.id).filter(x => wkind(x) !== 'place' && (x.data.placeIds || []).includes(w.id));
+    let status = '';
+    if (wd.geoKey !== key) status = '<span class="geo wait">위치 찾는 중…</span>';
+    else if (typeof wd.lat !== 'number') status = '<span class="geo bad">⚠ 위치를 못 찾았어요 · 눌러서 구글맵 링크를 넣어 주세요</span>';
+    return `${walk != null ? `<div class="walkgap">🚶 약 ${walk}분</div>` : ''}<div class="witem place ${wd.done ? 'done' : ''}">
+      <input type="checkbox" data-id="${w.id}" data-f="done" ${wd.done ? 'checked' : ''} ${ro ? 'disabled' : ''} title="다녀왔어요">
+      <div class="wbody" data-act="openWish" data-id="${w.id}">
+        <div class="wname">${esc(wd.name)} <a class="maplink" href="${esc(placeUrl(t, w))}" target="_blank" rel="noopener">📍</a></div>
+        ${status}${wd.memo ? `<div class="pmemo">${esc(wd.memo)}</div>` : ''}
+        ${wishes.length || plans.length ? `<div class="wplans">${wishes.map(x => `<span class="pchip">${WISH[wkind(x)].icon} ${esc(x.data.name)}</span>`).join('')}${plans.map(planChip).join('')}</div>` : ''}
+      </div>
+      ${ro ? '' : `<button class="btn small" data-act="placeToPlan" data-id="${w.id}">＋일정</button>`}
+    </div>`;
+  }
+
+  // 위치 찾기와 도보 시간 계산 (화면을 그린 뒤 필요한 것만 서버에 요청)
+  function geoSweep() {
+    const t = curTrip();
+    if (!t || !canEdit() || S.view.sub !== 'wish') return;
+    const places = list('wish', t.id).filter(w => wkind(w) === 'place');
+    for (const w of places) {
+      const key = placeKey(t, w);
+      if (w.data.geoKey === key || S.geoBusy[w.id] || !w.data.name) continue;
+      S.geoBusy[w.id] = key;
+      api('geo', { query: (w.data.name || '') + ' ' + (w.data.city || (t.data.cities || [])[0] || ''), url: w.data.placeUrl || '' })
+        .then(j => {
+          const cur = get(w.id);
+          if (!j.ok || !cur || placeKey(t, cur) !== key) return;
+          update(w.id, j.notFound ? { geoKey: key, lat: null, lng: null, addr: '' } : { geoKey: key, lat: j.lat, lng: j.lng, addr: j.addr || '' }, 300);
+          requestRender();
+        })
+        .catch(() => { })
+        .finally(() => { delete S.geoBusy[w.id]; });
+    }
+    if (S.walkBusy) return;
+    const ready = places.filter(w => w.data.geoKey === placeKey(t, w) && typeof w.data.lat === 'number');
+    const pairs = [];
+    for (let i = 0; i < ready.length; i++) for (let j = i + 1; j < ready.length; j++) {
+      if (walkMin(ready[i], ready[j]) === undefined) pairs.push([ready[i].data, ready[j].data]);
+    }
+    if (!pairs.length) return;
+    const batch = pairs.slice(0, 20);
+    S.walkBusy = true;
+    api('walk', { pairs: batch.map(([a, b]) => ({ a: [a.lat, a.lng], b: [b.lat, b.lng] })) })
+      .then(j => {
+        if (!j.ok) return;
+        batch.forEach(([a, b], i) => { S.walk[wkey(a, b)] = j.minutes[i] == null ? null : j.minutes[i]; });
+        ls.set(K.walk, S.walk);
+        requestRender();
+      })
+      .catch(() => { })
+      .finally(() => { S.walkBusy = false; if (pairs.length > batch.length) setTimeout(geoSweep, 300); });
   }
 
   // ── 체크리스트 ──
@@ -565,7 +709,11 @@
     const fn = { plan: planSheet, trip: tripSheet, stay: staySheet, wish: wishSheet, settings: settingsSheet, trash: trashSheet }[S.sheet.kind];
     el.innerHTML = `<div class="grab"></div>` + fn(tgt);
     el.hidden = false; bg.hidden = false;
-    if (fresh) { el.scrollTop = 0; const f = el.querySelector('[autofocus]'); if (f && isWide()) f.focus(); }
+    if (fresh) {
+      el.scrollTop = 0;
+      const f = S.sheet.focus ? el.querySelector(`[data-sf="${S.sheet.focus}"]`) : el.querySelector('[autofocus]');
+      if (f && (isWide() || S.sheet.focus)) { f.focus(); if (f.select) f.select(); }
+    }
   }
 
   const ROflag = () => !canEdit() || (S.view.tripId && get(S.view.tripId) && get(S.view.tripId).data.done);
@@ -585,6 +733,8 @@
   function planSheet(p) {
     const t = get(S.view.tripId), pd = p.data, ro = ROflag();
     let h = `<h3>${S.sheet.draft ? '일정 추가' : '일정'}</h3>`;
+    const src = pd.placeId && get(pd.placeId);
+    if (src && isVisible(src)) h += `<div class="fromplace">📍 가고 싶은 곳 「${esc(src.data.name)}」에서 추가한 일정</div>`;
     h += `<div class="row2">${sfInput(p, 'time', '시간', '', 'time')}${sfInput(p, 'endTime', '종료 시간 (선택)', '', 'time')}</div>`;
     h += `<div class="fld"><span>카테고리</span><div class="catgrid">${CATS.map(c => `<button class="catbtn ${pd.cat === c[0] ? 'on' : ''}" data-act="setCat" data-v="${c[0]}" ${ro ? 'disabled' : ''}>${c[1]}<small>${c[2]}</small></button>`).join('')}</div></div>`;
     h += sfInput(p, 'title', '내용', '예: 아사쿠사 산책', 'text', 'autofocus');
@@ -601,9 +751,10 @@
     const n = t.data.days || 1;
     h += `<label class="fld"><span>날짜</span><select data-sf="day" ${ro ? 'disabled' : ''}>${Array.from({ length: n }, (_, i) => `<option value="${i}" ${(pd.day || 0) === i ? 'selected' : ''}>Day ${i + 1} · ${fmtMD(addDays(t.data.start, i))}</option>`).join('')}</select></label>`;
     // 위시 연결
-    const ws = list('wish', t.id).sort(byOrder);
+    const ws = list('wish', t.id).filter(w => wkind(w) !== 'place').sort((a, b) => wkind(a).localeCompare(wkind(b)) || byOrder(a, b));
     const linked = w => S.sheet.draft ? (S.sheet.draft.wishIds || []).includes(w.id) : (w.data.planIds || []).includes(p.id);
-    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label class="lk-row"><input type="checkbox" data-linkwish="${w.id}" ${linked(w) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${WISH[w.data.kind === 'eat' ? 'eat' : 'buy'].icon} ${esc(w.data.name)}</span></label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
+    const viaPlace = w => pd.placeId && (w.data.placeIds || []).includes(pd.placeId);
+    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(w => `<label class="lk-row"><input type="checkbox" data-linkwish="${w.id}" ${linked(w) || viaPlace(w) ? 'checked' : ''} ${ro || viaPlace(w) ? 'disabled' : ''}><span>${WISH[wkind(w)].icon} ${esc(w.data.name)}${viaPlace(w) ? ' <small class="muted">(장소에 연결됨)</small>' : ''}</span></label>`).join('')}</div>` : '<div class="hint">위시리스트 탭에서 먼저 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(p, 'delPlan');
   }
 
@@ -641,11 +792,16 @@
   }
 
   function wishSheet(w) {
-    const t = get(S.view.tripId), ro = ROflag();
+    const t = get(S.view.tripId), ro = ROflag(), k = wkind(w);
     let h = `<h3>위시</h3>`;
-    h += `<div class="seg small">${Object.entries(WISH).map(([k, v]) => `<button class="${(w.data.kind === 'eat' ? 'eat' : 'buy') === k ? 'on' : ''}" data-act="setKind" data-v="${k}" ${ro ? 'disabled' : ''}>${v.icon} ${v.name}</button>`).join('')}</div>`;
+    h += `<div class="seg small three">${Object.entries(WISH).map(([key, v]) => `<button class="${k === key ? 'on' : ''}" data-act="setKind" data-v="${key}" ${ro ? 'disabled' : ''}>${v.icon} ${v.name}</button>`).join('')}</div>`;
     h += sfInput(w, 'name', '이름', '', 'text', 'autofocus');
+    if (k === 'place') return h + placeSheetBody(t, w, ro);
     h += sfText(w, 'memo', '메모', '');
+    // 장소 연결
+    const places = list('wish', t.id).filter(x => wkind(x) === 'place').sort(byOrder);
+    const pids = w.data.placeIds || [];
+    h += `<div class="fld"><span>${k === 'eat' ? '먹을 수 있는' : '살 수 있는'} 가고 싶은 곳</span>${places.length ? `<div class="linklist">${places.map(x => `<label class="lk-row"><input type="checkbox" data-linkplace="${x.id}" ${pids.includes(x.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>📍 ${esc(x.data.name)}</span></label>`).join('')}</div>` : '<div class="hint">「📍 가고 싶은 곳」 탭에서 장소를 추가하면 여기서 연결할 수 있어요.</div>'}</div>`;
     const ids = w.data.planIds || [];
     let pl = '';
     for (let d = 0; d < (t.data.days || 1); d++) {
@@ -656,6 +812,27 @@
     }
     h += `<div class="fld"><span>이걸 할 수 있는 일정</span>${pl ? `<div class="linklist">${pl}</div>` : '<div class="hint">일정 탭에서 먼저 일정을 추가해 주세요.</div>'}</div>`;
     return h + sheetFoot(w, 'delWish');
+  }
+
+  function placeSheetBody(t, w, ro) {
+    const wd = w.data, cities = t.data.cities || [];
+    let h = '';
+    if (cities.length > 1) h += `<label class="fld"><span>도시</span><select data-sf="city" ${ro ? 'disabled' : ''}>${cities.map(c => `<option ${c === (wd.city || cities[0]) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>`;
+    h += sfInput(w, 'placeUrl', '구글맵 링크 (선택)', '정확한 위치가 필요하면 구글맵 공유 링크 붙여넣기', 'url');
+    const key = placeKey(t, w);
+    const st = wd.geoKey !== key ? '🔎 위치 찾는 중…'
+      : typeof wd.lat === 'number' ? `✅ 위치 확인됨${wd.addr ? ' · ' + esc(wd.addr) : ''}`
+        : '⚠ 구글 지도에서 위치를 찾지 못했어요. 이름을 더 자세히 쓰거나 구글맵 링크를 붙여넣어 주세요.';
+    h += `<div class="hint">${st} · <a href="${esc(placeUrl(t, w))}" target="_blank" rel="noopener">구글맵에서 보기</a></div>`;
+    h += sfText(w, 'memo', '메모', '운영시간, 휴무일 등');
+    // 여기서 할 위시(사올 것/먹을 것)
+    const ws = list('wish', t.id).filter(x => wkind(x) !== 'place').sort((a, b) => wkind(a).localeCompare(wkind(b)) || byOrder(a, b));
+    h += `<div class="fld"><span>여기서 할 위시</span>${ws.length ? `<div class="linklist">${ws.map(x => `<label class="lk-row"><input type="checkbox" data-placewish="${x.id}" ${(x.data.placeIds || []).includes(w.id) ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>${WISH[wkind(x)].icon} ${esc(x.data.name)}</span></label>`).join('')}</div>` : '<div class="hint">「사올 것」「먹을 것」 탭에서 추가하면 여기서 연결할 수 있어요.</div>'}</div>`;
+    // 일정
+    const plans = plansOfPlace(t.id, w.id);
+    h += `<div class="fld"><span>일정</span>${plans.length ? `<div class="wplans">${plans.map(planChip).join('')}</div>` : '<div class="hint">아직 일정에 없어요.</div>'}</div>`;
+    if (!ro) h += `<button class="btn primary wide-btn" data-act="placeToPlan" data-id="${w.id}">＋ 일정에 추가</button>`;
+    return h + `<div class="sfoot">${ro ? '' : `<button class="btn danger" data-act="delWish">삭제</button>`}<button class="btn primary" data-act="closeSheet">닫기</button></div>`;
   }
 
   function settingsSheet() {
@@ -809,6 +986,20 @@
       removeRec(S.sheet.id); S.sheet = null; S.view.tripId = null; render(); toast('휴지통으로 옮겼어요');
     },
     newPlan() { openSheet({ kind: 'plan', draft: { data: { day: S.view.day, cat: 'sight', time: '', endTime: '', title: '', memo: '' }, wishIds: [] } }); },
+    newAt(el) {
+      const t = curTrip(); if (!t || t.data.done || !canEdit()) return;
+      const hr = +el.dataset.v;
+      openSheet({ kind: 'plan', focus: el.dataset.focus || 'title', draft: { data: { day: S.view.day, cat: 'sight', time: pad(hr) + ':00', endTime: '', title: '', memo: '', order: 0 }, wishIds: [] } });
+    },
+    early() { S.early = true; render(); },
+    placeToPlan(el, ev) {
+      if (ev) ev.stopPropagation();
+      const w = get(el.dataset.id), t = curTrip(); if (!w || !t) return;
+      S.view.sub = 'plan';
+      const day = Math.min(S.view.day, (t.data.days || 1) - 1);
+      openSheet({ kind: 'plan', focus: 'time', draft: { data: { day, cat: 'sight', time: '', endTime: '', title: w.data.name, place: w.data.name, placeUrl: w.data.placeUrl || '', memo: '', placeId: w.id }, wishIds: [] } });
+      render();
+    },
     openPlan(el, ev) { if (ev && ev.target.closest('a')) return; openSheet({ kind: 'plan', id: el.dataset.id }); },
     delPlan() {
       const id = S.sheet.id;
@@ -826,7 +1017,7 @@
     openStay(el, ev) { if (ev && ev.target.closest('a')) return; openSheet({ kind: 'stay', id: el.dataset.id }); },
     delStay() { removeRec(S.sheet.id); S.sheet = null; render(); toast('휴지통으로 옮겼어요'); },
     openWish(el) { openSheet({ kind: 'wish', id: el.dataset.id }); },
-    setKind(el) { sheetSet('kind', el.dataset.v, 0); renderSheet(); render(); },
+    setKind(el) { sheetSet('kind', el.dataset.v, 0); S.view.wishKind = el.dataset.v; renderSheet(); render(); },
     delWish() { removeRec(S.sheet.id); S.sheet = null; render(); toast('휴지통으로 옮겼어요'); },
     gotoPlan(el, ev) {
       ev.stopPropagation();
@@ -920,6 +1111,15 @@
       }
       requestRender(); return;
     }
+    if (el.dataset.linkplace) {
+      const ids = new Set(tgt.data.placeIds || []); el.checked ? ids.add(el.dataset.linkplace) : ids.delete(el.dataset.linkplace);
+      sheetSet('placeIds', [...ids], 300); requestRender(); return;
+    }
+    if (el.dataset.placewish) {
+      const x = get(el.dataset.placewish); const ids = new Set(x.data.placeIds || []);
+      el.checked ? ids.add(s.id) : ids.delete(s.id);
+      update(x.id, { placeIds: [...ids] }, 300); requestRender(); return;
+    }
     if (el.dataset.linkplan) {
       const ids = new Set(tgt.data.planIds || []); el.checked ? ids.add(el.dataset.linkplan) : ids.delete(el.dataset.linkplan);
       sheetSet('planIds', [...ids], 300); requestRender(); return;
@@ -957,6 +1157,7 @@
         requestRender(); return;
       }
     }
+    if (s.kind === 'plan' && f === 'time') { sheetSet('time', v, 300); sheetSet('order', v ? +v.slice(3, 5) : 0, 300); requestRender(); return; }
     if (s.kind === 'plan' && f === 'day') { sheetSet('day', +v, 300); S.view.day = +v; render(); requestRender(); return; }
     if (s.kind === 'stay' && (f === 'inDay' || f === 'outDay')) {
       const n = +v;
@@ -972,6 +1173,7 @@
   // ───────── 이벤트 연결 ─────────
   const TEXTY = el => el.matches('input:not([type=checkbox]):not([type=date]):not([type=time]),textarea');
   document.addEventListener('click', e => {
+    if (e.target.closest('.handle')) return;
     const el = e.target.closest('[data-act]');
     if (!el) return;
     if (el.tagName === 'FORM') return;
@@ -997,7 +1199,7 @@
       if (el.type === 'checkbox') render(); else requestRender();
       return;
     }
-    if (el.closest('#sheet') && (el.dataset.sf || el.dataset.linkwish || el.dataset.linkplan || el.dataset.daycity != null)) { sheetChange(el); return; }
+    if (el.closest('#sheet') && (el.dataset.sf || el.dataset.linkwish || el.dataset.linkplan || el.dataset.linkplace || el.dataset.placewish || el.dataset.daycity != null)) { sheetChange(el); return; }
     if (el.dataset.actChange === 'dayCity') {
       const t = curTrip(); const dc = (t.data.dayCities || []).slice(); dc[S.view.day] = el.value;
       update(t.id, { dayCities: dc }, 300); render();
@@ -1008,18 +1210,102 @@
     if (f.dataset.actSubmit === 'pin') submitPin(f.pin.value);
     if (f.dataset.actSubmit === 'addWish') {
       const name = f.name.value.trim(); if (!name) return;
-      create('wish', S.view.tripId, { name, kind: S.view.wishKind, memo: '', done: false, planIds: [], order: nextOrder('wish', S.view.tripId) });
+      const t = curTrip();
+      create('wish', S.view.tripId, Object.assign({ name, kind: S.view.wishKind, memo: '', done: false, planIds: [], order: nextOrder('wish', S.view.tripId) },
+        S.view.wishKind === 'place' ? { city: cityOf(t, S.view.day) } : {}));
       render();
       const i = document.querySelector('form[data-act-submit="addWish"] input'); if (i) i.focus();
     }
   });
   $('#sheetbg').addEventListener('click', () => closeSheet());
 
+  // 일정 끌어서 옮기기 (⠿ 손잡이)
+  let drag = null;
+  function dropTarget(y) {
+    const rows = [...document.querySelectorAll('#tgrid .trow')];
+    let row = rows.find(r => { const b = r.getBoundingClientRect(); return y >= b.top && y < b.bottom; });
+    if (!row && rows.length) row = y < rows[0].getBoundingClientRect().top ? rows[0] : rows[rows.length - 1];
+    if (!row) return null;
+    const cell = row.querySelector('.tcell');
+    const cards = [...cell.querySelectorAll(':scope > .pwrap')].filter(c => c.dataset.pid !== drag.id);
+    let idx = cards.findIndex(c => { const b = c.getBoundingClientRect(); return y < b.top + b.height / 2; });
+    if (idx < 0) idx = cards.length;
+    return { row, cell, cards, idx, hour: row.dataset.hour === '' ? null : +row.dataset.hour };
+  }
+  document.addEventListener('pointerdown', e => {
+    const hd = e.target.closest('.handle');
+    if (!hd || !canEdit()) return;
+    const wrap = hd.closest('.pwrap'); if (!wrap) return;
+    e.preventDefault();
+    const b = wrap.getBoundingClientRect();
+    const ghost = wrap.cloneNode(true);
+    ghost.classList.add('ghost'); ghost.style.width = b.width + 'px'; ghost.style.left = b.left + 'px'; ghost.style.top = b.top + 'px';
+    document.body.appendChild(ghost);
+    wrap.classList.add('dragging');
+    const ind = document.createElement('div'); ind.className = 'dropline';
+    drag = { id: hd.dataset.drag, wrap, ghost, ind, offY: e.clientY - b.top, y: e.clientY, moved: false };
+    try { hd.setPointerCapture(e.pointerId); } catch (err) { }
+    drag.timer = setInterval(() => { // 화면 끝에 가까우면 자동 스크롤
+      if (!drag) return;
+      if (drag.y < 90) window.scrollBy(0, -14); else if (drag.y > window.innerHeight - 110) window.scrollBy(0, 14);
+      placeIndicator();
+    }, 30);
+  });
+  function placeIndicator() {
+    const tg = dropTarget(drag.y); if (!tg) return;
+    drag.tg = tg;
+    const ref = tg.cards[tg.idx];
+    if (ref) tg.cell.insertBefore(drag.ind, ref); else tg.cell.appendChild(drag.ind);
+    document.querySelectorAll('.trow.over').forEach(r => r !== tg.row && r.classList.remove('over'));
+    tg.row.classList.add('over');
+  }
+  document.addEventListener('pointermove', e => {
+    if (!drag) return;
+    e.preventDefault();
+    drag.y = e.clientY; drag.moved = true;
+    drag.ghost.style.top = (e.clientY - drag.offY) + 'px';
+    placeIndicator();
+  }, { passive: false });
+  function endDrag(apply) {
+    if (!drag) return;
+    const d = drag; drag = null;
+    clearInterval(d.timer);
+    d.ghost.remove(); d.ind.remove(); d.wrap.classList.remove('dragging');
+    document.querySelectorAll('.trow.over').forEach(r => r.classList.remove('over'));
+    if (apply && d.moved && d.tg) dropPlan(d.id, d.tg.hour, d.tg.idx);
+    else render();
+  }
+  document.addEventListener('pointerup', () => endDrag(true));
+  document.addEventListener('pointercancel', () => endDrag(false));
+  function dropPlan(id, hour, idx) {
+    const t = curTrip(), p = get(id); if (!t || !p) return;
+    const same = plansOfDay(t.id, S.view.day).filter(x => x.id !== id && hourOf(x) === hour);
+    const prev = same[idx - 1], next = same[idx];
+    let order;
+    if (prev && next) order = (okey(prev) + okey(next)) / 2;
+    else if (prev) order = okey(prev) + 1;
+    else if (next) order = okey(next) - 1;
+    else order = hour === null ? 0 : (p.data.time ? +p.data.time.slice(3, 5) : 0);
+    const patch = { order };
+    const oldH = hourOf(p);
+    if (hour === null) { patch.time = ''; patch.endTime = ''; }
+    else if (oldH !== hour) {
+      const mm = p.data.time ? p.data.time.slice(3, 5) : '00';
+      patch.time = pad(hour) + ':' + mm;
+      if (p.data.endTime && oldH !== null) { // 종료 시간도 같은 만큼 옮김
+        const e = (+p.data.endTime.slice(0, 2) + hour - oldH) * 60 + +p.data.endTime.slice(3, 5);
+        patch.endTime = e >= 0 && e < 24 * 60 ? pad(Math.floor(e / 60)) + ':' + pad(e % 60) : '';
+      }
+    }
+    update(id, patch, 300);
+    render();
+  }
+
   // 날짜 좌우 넘기기 (손가락 / 트랙패드 / 키보드)
   let tx = 0, ty = 0, tOk = false;
   document.addEventListener('touchstart', e => {
     const p = e.target.closest('#dayPanel');
-    tOk = !!p && !e.target.closest('input,textarea,select');
+    tOk = !!p && !e.target.closest('input,textarea,select,.handle') && !drag;
     if (tOk) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }
   }, { passive: true });
   document.addEventListener('touchend', e => {

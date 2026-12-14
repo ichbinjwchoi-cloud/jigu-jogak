@@ -55,6 +55,10 @@ function handle_(req) {
       return withLock_(function () { return restore_(req.id); });
     case 'uncheckAll':
       return withLock_(function () { return uncheckAll_(); });
+    case 'geo':
+      return geo_(String(req.query || ''), String(req.url || ''));
+    case 'walk':
+      return walk_(req.pairs || []);
     default:
       return { ok: false, error: 'bad_action' };
   }
@@ -251,6 +255,86 @@ function uncheckAll_() {
     changed.push(r);
   }
   return { ok: true, records: changed };
+}
+
+// ───────────────────────── 지도: 위치 찾기 · 도보 시간 ─────────────────────────
+// Apps Script 기본 지도 기능(Maps 서비스)을 사용 — API 키·결제 등록 필요 없음
+
+function parseCoords_(url) {
+  var m = url.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);           // 장소 핀 좌표
+  if (!m) m = url.match(/[?&](?:q|query|ll|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)/);
+  if (!m) m = url.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);           // 지도 화면 중심
+  return m ? { lat: Number(m[1]), lng: Number(m[2]) } : null;
+}
+
+function expandUrl_(url) {
+  // maps.app.goo.gl 같은 짧은 링크를 실제 주소로 펼침
+  for (var i = 0; i < 4; i++) {
+    if (parseCoords_(url) || !/goo\.gl|g\.co|maps\.app/.test(url)) break;
+    var res = UrlFetchApp.fetch(url, { followRedirects: false, muteHttpExceptions: true });
+    var h = res.getHeaders();
+    var loc = h.Location || h.location;
+    if (!loc) break;
+    url = loc;
+  }
+  return url;
+}
+
+function geocode_(q) {
+  if (!q) return null;
+  var r = Maps.newGeocoder().setLanguage('ko').geocode(q);
+  if (r && r.status === 'OK' && r.results && r.results.length) {
+    var loc = r.results[0].geometry.location;
+    return { lat: loc.lat, lng: loc.lng, addr: r.results[0].formatted_address || '' };
+  }
+  return null;
+}
+
+function geo_(query, url) {
+  try {
+    if (url) {
+      var full = expandUrl_(url);
+      var c = parseCoords_(full);
+      if (c) return { ok: true, lat: c.lat, lng: c.lng, addr: '', via: 'link' };
+      var pm = full.match(/\/place\/([^\/@?]+)/);
+      if (pm) {
+        var g1 = geocode_(decodeURIComponent(pm[1].replace(/\+/g, ' ')));
+        if (g1) return { ok: true, lat: g1.lat, lng: g1.lng, addr: g1.addr, via: 'link' };
+      }
+    }
+    var g = geocode_(query);
+    if (g) return { ok: true, lat: g.lat, lng: g.lng, addr: g.addr, via: 'name' };
+    return { ok: true, notFound: true };
+  } catch (e) {
+    return { ok: false, error: 'geo', message: String(e && e.message || e) };
+  }
+}
+
+function walk_(pairs) {
+  var cache = CacheService.getScriptCache();
+  var out = [];
+  for (var i = 0; i < pairs.length && i < 25; i++) {
+    var a = pairs[i].a, b = pairs[i].b;
+    var key = 'w:' + [a[0].toFixed(5), a[1].toFixed(5), b[0].toFixed(5), b[1].toFixed(5)].join(',');
+    var hit = cache.get(key);
+    if (hit !== null && hit !== undefined) { out.push(Number(hit)); continue; }
+    var min = null;
+    try {
+      var d = Maps.newDirectionFinder().setOrigin(a[0], a[1]).setDestination(b[0], b[1])
+        .setMode(Maps.DirectionFinder.Mode.WALKING).getDirections();
+      if (d && d.routes && d.routes.length) min = Math.round(d.routes[0].legs[0].duration.value / 60);
+    } catch (e) { min = null; }
+    if (min !== null) cache.put(key, String(min), 21600);
+    out.push(min);
+  }
+  return { ok: true, minutes: out };
+}
+
+/** 지도 기능 권한을 허용받기 위한 함수 — 편집기에서 한 번 실행 */
+function authorizeMaps() {
+  Logger.log(JSON.stringify(geocode_('서울역')));
+  UrlFetchApp.fetch('https://www.google.com', { muteHttpExceptions: true });
+  Logger.log('지도 기능 준비 완료');
 }
 
 // ───────────────────────── 매일 자동 실행: 백업 + 휴지통 비우기 ─────────────────────────
